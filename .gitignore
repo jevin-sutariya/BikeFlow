@@ -23,11 +23,13 @@ env/
 data/raw/*
 data/processed/*
 data/samples/*
+data/extracted/*
 
 # Keep data folder structure
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 !data/samples/.gitkeep
+!data/extracted/.gitkeep
 
 # Logs
 *.log
