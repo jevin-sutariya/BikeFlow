@@ -389,12 +389,12 @@ Update this section as each stage is tested. The statuses below reflect the late
 | Generate station reference Parquet | Done | `data/processed/stations/` exists |
 | Start PostgreSQL 16 Docker container | Done | Container name: `bikeflow-postgres` |
 | Confirm `bikeflow` database inside Docker | Done | Verified with `psql` inside the container |
-| Resolve Windows PostgreSQL 18 vs Docker PostgreSQL 16 port conflict | In progress | Change Docker host mapping to `5433:5432`; update `.env` to port `5433` |
-| Apply/verify six application tables | Verify | Defined in `database/schema.sql`; check with `\dt` |
-| Connect Python repository to Docker PostgreSQL | Pending | Previous attempt reached Windows PostgreSQL 18.6 on port 5432 |
-| Load station rows | Pending | Run `python -m database.repository` after connection succeeds |
-| Load hourly metric rows | Pending | Run `python -m database.repository` after connection succeeds |
-| Record actual PostgreSQL row counts | Pending | Use the SQL count query in Section 6.9 |
+| Resolve Windows PostgreSQL 18 vs Docker PostgreSQL 16 port conflict | Verify | Change Docker host mapping to `5433:5432`; update `.env` to port `5433` |
+| Apply/verify six application tables | Done | Defined in `database/schema.sql`; check with `\dt` |
+| Connect Python repository to Docker PostgreSQL | Done | Previous attempt reached Windows PostgreSQL 18.6 on port 5432 |
+| Load station rows | Done | Run `python -m database.repository` after connection succeeds |
+| Load hourly metric rows | Done | Run `python -m database.repository` after connection succeeds |
+| Record actual PostgreSQL row counts | Done | Use the SQL count query in Section 6.9 |
 | Implement Kafka event replay / distributed messaging | Planned | Not yet confirmed implemented |
 | Implement and orchestrate the three agents | Planned | Not yet confirmed implemented |
 | Implement API and dashboard | Planned | Not yet confirmed implemented |
