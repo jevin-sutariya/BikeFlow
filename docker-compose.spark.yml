@@ -1,0 +1,18 @@
+services:
+  spark-preprocess:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: bikeflow-spark
+
+    working_dir: /app
+
+    volumes:
+      - .:/app
+
+    environment:
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      SPARK_LOCAL_IP: 127.0.0.1
+
+    command: python ingestion/preprocess.py
