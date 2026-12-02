@@ -120,10 +120,6 @@ If the tables do not exist yet, apply the schema first (see Step 4 below). After
 
 Run commands from the BikeFlow project root:
 
-```powershell
-cd "D:\Concordia\Fall 2026\DSD\Project\BikeFlow"
-```
-
 ### 6.1 Python virtual environment
 
 Create and activate a virtual environment (skip creation if `.venv` already exists):
