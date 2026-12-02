@@ -6,22 +6,18 @@ import pyarrow.dataset as ds
 import psycopg2
 from psycopg2.extras import execute_values
 from dotenv import load_dotenv
+from zoneinfo import ZoneInfo
+
+from database.connection import get_db_connection
 
 load_dotenv(override=True)
 
-DB_CONFIG = {
-    "host": os.getenv("POSTGRES_HOST", "127.0.0.1"),
-    "port": os.getenv("POSTGRES_PORT", "5432"),
-    "dbname": os.getenv("POSTGRES_DB", "bikeflow"),
-    "user": os.getenv("POSTGRES_USER", "postgres"),
-    "password": os.getenv("POSTGRES_PASSWORD"),
-}
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data" / "processed"
 
 BATCH_SIZE = 1000
-
+NY_TIMEZONE = ZoneInfo("America/New_York")
 
 def load_stations(conn):
     path = DATA_DIR / "stations"
@@ -95,7 +91,7 @@ def load_hourly_metrics(conn):
 
                 records.append((
                     row["station_id"],
-                    row["bucket_start"],
+                    row["bucket_start"].replace(tzinfo=NY_TIMEZONE),
                     row["pickup_count"],
                     row["return_count"],
                     row["net_flow"]
@@ -128,7 +124,7 @@ def load_hourly_metrics(conn):
 
 
 def main():
-    conn = psycopg2.connect(**DB_CONFIG)
+    conn = get_db_connection()
 
     try:
         print("Connected to BikeFlow database.")
