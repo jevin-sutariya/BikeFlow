@@ -1,0 +1,82 @@
+# All services managed here
+
+name: bikeflow
+
+services:
+
+  # PostgreSQL database
+  postgres:
+    image: postgres:16
+    container_name: bikeflow-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-bikeflow}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+
+  # Spark data preprocessing
+  spark-preprocess:
+    profiles: ["preprocess"]
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: bikeflow-spark
+    working_dir: /app
+
+    volumes:
+      - .:/app
+
+    environment:
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      SPARK_LOCAL_IP: 127.0.0.1
+
+    command: ["python", "ingestion/preprocess.py"]
+
+
+  # Shared runner for Demand, Anomaly and Recommendation agents
+  agent-runner:
+    profiles: ["agents"]
+
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+
+    working_dir: /app
+
+    env_file:
+      - .env
+
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    command: ["python", "-m", "agents.demand.worker"]
+
+
+volumes:
+  postgres_data:
+    external: true
+    name: bikeflow_postgres_data

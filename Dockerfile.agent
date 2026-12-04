@@ -1,0 +1,17 @@
+# Lightweight agent image
+
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /app
+
+COPY requirements-agent.txt .
+
+RUN pip install --no-cache-dir -r requirements-agent.txt
+
+COPY agents ./agents
+COPY database ./database
+
+CMD ["python", "-m", "agents.demand.worker"]
