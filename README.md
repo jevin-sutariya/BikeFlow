@@ -1,118 +1,617 @@
-# BikeFlow – Distributed AI-Based Bike-Sharing Management System
+# BikeFlow - Distributed AI-Based Bike-Sharing Management System
 
-**Project:** Distributed Systems Design (DSD)  
-**Current development branch:** `features/agent-implementation`  
-**Last documented progress:** December 2, 2026
+**Course:** Distributed Systems Design (DSD)  
+**Current branch:** `features/agent-implementation`  
+**Documentation status:** December 4, 2026
 
-BikeFlow is a distributed, AI-assisted bike-sharing management system. It processes Citi Bike trip data, stores station-level hourly activity in PostgreSQL, and uses specialized agents to analyse demand, detect unusual station activity, and recommend bike redistribution.
+BikeFlow processes historical NYC Citi Bike trip data, calculates station-level demand baselines, identifies abnormal activity, and generates deterministic bicycle redistribution recommendations. Independent Python agents are coordinated by LangGraph, connected to an asynchronous Kafka request/event channel, and backed by PostgreSQL.
 
-The project is being developed incrementally. The current implementation focuses on data ingestion and preprocessing, PostgreSQL persistence, and the Demand Analysis Agent. Anomaly detection, redistribution recommendations, orchestration, streaming integration, and the dashboard are subsequent development stages.
+## Table of Contents
+
+- [1. Project Overview](#1-project-overview)
+- [2. Technology Stack](#2-technology-stack)
+- [3. Repository Structure](#3-repository-structure)
+- [4. System Architecture and Workflow](#4-system-architecture-and-workflow)
+- [5. Agent Documentation](#5-agent-documentation)
+- [6. LangGraph and Kafka Integration](#6-langgraph-and-kafka-integration)
+- [7. PostgreSQL Database Design](#7-postgresql-database-design)
+- [8. Data Pipeline and Dataset](#8-data-pipeline-and-dataset)
+- [9. Docker and Containerization](#9-docker-and-containerization)
+- [10. Environment Variables and Setup](#10-environment-variables-and-setup)
+- [11. Issues Encountered and Solutions](#11-issues-encountered-and-solutions)
+- [12. Execution Commands and Examples](#12-execution-commands-and-examples)
+- [13. Current Implementation Status](#13-current-implementation-status)
+- [14. Testing and Validation](#14-testing-and-validation)
+- [15. Architecture Decisions and Limitations](#15-architecture-decisions-and-limitations)
+- [16. Git and Branch Information](#16-git-and-branch-information)
 
 ---
 
-## 1. Project Objectives
+## 1. Project Overview
 
-BikeFlow aims to:
+### Problem statement
 
-- Process bike-sharing trip records into station-level events and hourly metrics.
-- Maintain historical station activity in PostgreSQL.
-- Estimate expected pickups and returns using historical observations.
-- Detect unusual demand or station conditions.
-- Recommend moving bikes between stations when imbalances are identified.
-- Coordinate specialized agents as part of a distributed workflow.
-- Expose results through an API and dashboard.
+Bike-sharing operators must balance bicycle availability across stations. Historical trip records reveal recurring station-hour demand patterns, but unusual pickup or return activity can create temporary surpluses and deficits. BikeFlow provides a reproducible, distributed analysis pipeline for identifying such patterns and proposing redistribution actions.
 
-The project uses Python, Apache Spark, PyArrow, PostgreSQL, Docker, and a modular agent/worker structure. Kafka and workflow orchestration are part of the planned distributed architecture; their integration is not yet complete.
+The current system operates on historical Citi Bike data. It does not consume a live Citi Bike API and does not confirm real-time bicycle inventory.
 
-## 2. Current Project Structure
+### Objectives
 
-The following is the established project layout. Some directories and modules are present as placeholders for later implementation.
+- Ingest and validate historical Citi Bike CSV data.
+- Derive cleaned trips, pickup/return events, station records, and hourly station metrics.
+- Store source and analytical data in PostgreSQL.
+- Calculate historical weekday/hour demand baselines.
+- Detect unusual pickup and return behavior.
+- Rank nearby surplus-to-deficit station pairs.
+- Execute the three agents sequentially through LangGraph.
+- Decouple workflow requests and execution-event reporting through Kafka.
+- Preserve agent lifecycle, input range, records processed, summaries, and errors in PostgreSQL.
+
+### Stakeholders and capabilities
+
+The primary stakeholders are course evaluators, operators reviewing redistribution suggestions, developers, and analysts. The implemented system can:
+
+- Show station-level historical pickup and return counts.
+- Estimate expected station demand from earlier comparable observations.
+- Flag statistically unusual station-hours.
+- Suggest a limited number of pending redistribution actions.
+- Record and inspect agent failures and successful executions.
+- Publish workflow progress as Kafka events.
+
+### Why a distributed multi-agent design
+
+The agents have separate responsibilities and data lifecycles:
+
+- Demand analysis creates baselines.
+- Anomaly detection depends on those baselines.
+- Recommendation generation consumes both baselines and anomaly signals.
+
+LangGraph maintains workflow state and node transitions. Kafka receives pipeline requests and publishes lifecycle events without implementing the numerical workflow itself. PostgreSQL is the authoritative persisted state. Docker packages the database, broker, preprocessing, and worker runtimes into a reproducible environment.
+
+---
+
+## 2. Technology Stack
+
+| Technology | Role in BikeFlow |
+|---|---|
+| Python 3.11 | Agent logic, Spark entry points, database access, Kafka integration, and LangGraph workflow |
+| Apache Spark 4.3 / PySpark | Extracts and cleans trip CSV data, creates events and station-hour aggregates, and writes Parquet |
+| Apache Kafka 4.4.0 | Carries pipeline requests and workflow/agent event messages |
+| confluent-kafka | Python Kafka producer and consumer implementation |
+| PostgreSQL 16 | Stores stations, hourly metrics, anomalies, recommendations, processing runs, and agent runs |
+| psycopg2-binary | PostgreSQL connections and parameterized SQL |
+| PyArrow | Reads and batches Spark Parquet output for database loading |
+| LangGraph | Defines the sequential Demand -> Anomaly -> Recommendation workflow and shared state |
+| LangChain / LangSmith | Not used directly by the implemented application workflow; LangGraph is the orchestration dependency |
+| python-dotenv | Loads `.env` configuration for host-side and containerized Python processes |
+| Docker / Docker Compose | Runs PostgreSQL, Kafka, Spark preprocessing, and the workflow worker |
+| Streamlit | Dependency and [dashboard/app.py](dashboard/app.py) placeholder are present, but no Streamlit application is implemented |
+| FastAPI | Dependency is present in the local environment lock file, but [api/main.py](api/main.py) is empty |
+| pytest | Test framework declared in the full local environment; no complete pytest integration suite is present |
+
+There is no standalone LangChain chain, tool, prompt chain, or LLM integration in the application code.
+
+---
+
+## 3. Repository Structure
 
 ```text
 BikeFlow/
 ├── agents/
-│   ├── anomaly/
-│   │   ├── agent.py
-│   │   └── worker.py
 │   ├── demand/
 │   │   ├── agent.py
 │   │   └── worker.py
-│   └── recommendation/
-│       ├── agent.py
-│       └── worker.py
-├── api/
-│   └── main.py
+│   ├── anomaly/
+│   │   ├── agent.py
+│   │   └── worker.py
+│   ├── recommendation/
+│   │   ├── agent.py
+│   │   └── worker.py
+│   └── __init__.py
 ├── coordinator/
+│   ├── agent_execution.py
 │   ├── graph.py
 │   ├── state.py
-│   └── workflow.py
-├── dashboard/
-│   └── app.py
+│   ├── submit.py
+│   └── worker.py
+├── kafka/
+│   ├── events.py
+│   └── read_events.py
 ├── database/
 │   ├── connection.py
 │   ├── repository.py
-│   └── schema.sql
-├── docs/
+│   ├── schema.sql
+│   └── recommendation_schema_check.sql
 ├── ingestion/
-│   ├── download_data.py
 │   ├── preprocess.py
+│   ├── download_data.py
 │   ├── validate_data.py
 │   └── validate_processed.py
-├── kafka/
+├── api/
+│   └── main.py              # Empty
+├── dashboard/
+│   └── app.py               # Empty
+├── docs/
+│   ├── architecture.md
+│   └── demo_plan.md
 ├── tests/
+│   └── test_recommendation.py
 ├── data/
 │   ├── raw/
 │   ├── extracted/
 │   └── processed/
-├── .env
 ├── .env.example
-└── README.md
+├── Dockerfile
+├── Dockerfile.agent
+├── compose.yaml
+├── requirements.txt
+├── requirements-agent.txt
+└── requirements-docker.txt
 ```
 
-### Main module responsibilities
+### Important modules
 
-| Module | Responsibility | Current status |
-|---|---|---|
-| `ingestion/` | Download, validate, and preprocess trip data | Initial pipeline implemented and executed |
-| `database/schema.sql` | Define relational database tables and constraints | Schema created and applied |
-| `database/connection.py` | Provide the shared PostgreSQL connection | Connection utility implemented |
-| `database/repository.py` | Load station and hourly Parquet data into PostgreSQL | Initial loader implemented; timezone handling must remain explicit for future reloads |
-| `agents/demand/agent.py` | Calculate expected station pickups and returns | Implemented; historical-only version executed |
-| `agents/demand/worker.py` | Run the Demand Agent and record execution status | Implemented and executed |
-| `agents/anomaly/` | Detect unusual station activity | Pending implementation |
-| `agents/recommendation/` | Recommend bike redistribution | Pending implementation |
-| `coordinator/` | Coordinate agent execution and shared workflow state | Planned / placeholder modules |
-| `kafka/` | Messaging and event-stream integration | Pending integration |
-| `api/` | Expose BikeFlow functionality through an API | Pending implementation |
-| `dashboard/` | Display station metrics, anomalies, and recommendations | Pending implementation |
-| `tests/` | Automated tests | To be expanded |
+| Path | Responsibility |
+|---|---|
+| [ingestion/preprocess.py](ingestion/preprocess.py) | Extracts ZIP files, cleans trips, builds events/hourly metrics/stations, and writes Parquet |
+| [database/repository.py](database/repository.py) | Loads station and hourly metric Parquet datasets into PostgreSQL |
+| [database/schema.sql](database/schema.sql) | Creates the implementation's six data tables, foreign keys, constraints, and indexes |
+| [agents/demand/agent.py](agents/demand/agent.py) | Calculates the historical-only station weekday/hour baselines |
+| [agents/anomaly/agent.py](agents/anomaly/agent.py) | Scores pickup/return deviations and inserts anomalies |
+| [agents/recommendation/agent.py](agents/recommendation/agent.py) | Finds and ranks nearby surplus/deficit station pairs |
+| [coordinator/graph.py](coordinator/graph.py) | Defines the LangGraph StateGraph |
+| [coordinator/worker.py](coordinator/worker.py) | Consumes Kafka pipeline requests and invokes LangGraph |
+| [coordinator/submit.py](coordinator/submit.py) | Publishes a pipeline request to Kafka |
+| [kafka/events.py](kafka/events.py) | Publishes stage and pipeline event messages |
+| [kafka/read_events.py](kafka/read_events.py) | Reads workflow events for manual inspection |
 
 ---
 
-## 3. Dataset
+## 4. System Architecture and Workflow
 
-BikeFlow currently uses the August 2026 Citi Bike trip data downloaded from the Citi Bike System Data source:
+### Architecture
 
-<https://citibikenyc.com/system-data>
+```mermaid
+flowchart LR
+    CSV["Historical Citi Bike CSVs"] --> SPARK["PySpark preprocessing"]
+    ZIP["Raw ZIP archives"] --> SPARK
+    SPARK --> PARQUET["Trips, events, stations, hourly Parquet"]
+    PARQUET --> LOADER["Database repository loader"]
+    LOADER --> PG["PostgreSQL"]
 
-### Input data
+    SUBMIT["pipeline.requested producer"] --> REQ["Kafka pipeline requests"]
+    REQ --> WORKER["Kafka workflow worker"]
+    WORKER --> GRAPH["LangGraph StateGraph"]
 
-- Archive: `data/raw/2026-08-citibike-tripdata.zip`
-- Extracted CSV files: `data/extracted/202608-citibike-tripdata_1.csv` through `202608-citibike-tripdata_6.csv`
-- The CSV data contains trip identifiers, bike type, start/end timestamps, station identifiers and names, coordinates, and rider type.
+    GRAPH --> DEMAND["Demand Agent"]
+    DEMAND --> ANOMALY["Anomaly Agent"]
+    ANOMALY --> RECOMMEND["Recommendation Agent"]
 
-### Processed data
+    DEMAND <--> PG
+    ANOMALY <--> PG
+    RECOMMEND <--> PG
+    WORKER --> EVENTS["Kafka agent-events topic"]
+    EVENTS --> MONITOR["Event reader / operator"]
+```
 
-Spark preprocessing currently creates these Parquet datasets:
+[api/main.py](api/main.py) and [dashboard/app.py](dashboard/app.py) are empty placeholders. They are not currently part of an implemented runtime data flow.
 
-| Dataset | Contents |
+### Execution sequence
+
+```mermaid
+sequenceDiagram
+    participant Producer as Pipeline Submitter
+    participant Kafka as Kafka Request Topic
+    participant Worker as Workflow Worker
+    participant Graph as LangGraph
+    participant PG as PostgreSQL
+    participant Demand as Demand Agent
+    participant Anomaly as Anomaly Agent
+    participant Recommend as Recommendation Agent
+    participant Events as Kafka Event Topic
+
+    Producer->>Kafka: pipeline.requested JSON
+    Worker->>Kafka: Poll and consume request
+    Worker->>Graph: Invoke with pipeline ID/state
+    Graph->>Demand: Run Demand node
+    Demand->>PG: Update baselines and agent_run
+    Graph->>Events: demand agent.completed
+    Graph->>Anomaly: Run Anomaly node
+    Anomaly->>PG: Insert anomalies and update agent_run
+    Graph->>Events: anomaly agent.completed
+    Graph->>Recommend: Run Recommendation node
+    Recommend->>PG: Insert pending recommendations
+    Graph->>Events: recommendation agent.completed
+    Graph->>Events: pipeline.completed
+    Worker->>Kafka: Commit request offset after success
+```
+
+The preprocessing path is executed once or when source data is rebuilt. Agents execute sequentially within one LangGraph pipeline: Demand completes before Anomaly; Anomaly completes before Recommendation. Kafka decouples request submission from this database-backed workflow execution.
+
+### Workflow steps
+
+1. Download or provide one or more historical Citi Bike ZIP archives.
+2. The Spark preprocessing script extracts CSV files and validates required fields.
+3. Spark removes invalid and duplicate trips, filters implausible durations, and validates coordinates.
+4. Spark writes cleaned trips, pickup/return events, station records, and hourly station metrics as Parquet.
+5. The database repository loads stations and hourly metrics into PostgreSQL.
+6. The Demand Agent creates previous-observation weekday/hour baselines.
+7. The Anomaly Agent compares eligible observations with those baselines.
+8. The Recommendation Agent finds anomaly-backed source/target candidates and ranks feasible pairs.
+9. LangGraph passes shared state through those nodes.
+10. Kafka carries pipeline requests and best-effort lifecycle events.
+11. PostgreSQL remains the durable source of rows and execution history.
+
+---
+
+## 5. Agent Documentation
+
+### 5.1 Demand Analysis Agent
+
+- Implementation: [agents/demand/agent.py](agents/demand/agent.py)
+- Standalone entry point: [agents/demand/worker.py](agents/demand/worker.py)
+- LangGraph entry point: [coordinator/agent_execution.py](coordinator/agent_execution.py)
+
+The agent reads `station_hourly_metrics` and updates:
+
+- `expected_pickups`
+- `expected_returns`
+- `forecast_method`
+
+For station `s`, weekday `d`, and New York local hour `h`:
+
+```text
+expected_pickups(t) = average(previous pickup_count values)
+                       for s, d, h, with time < t
+
+expected_returns(t) = average(previous return_count values)
+                      for s, d, h, with time < t
+```
+
+The SQL partitions by:
+
+- `station_id`
+- New York local day of week
+- New York local hour
+
+It sorts by `bucket_start` and `metric_id`, with a window ending at one preceding row. The current observation and future observations are excluded. A minimum of three previous observations is required.
+
+The forecast method is:
+
+```text
+weekday_hour_historical_mean_min3
+```
+
+Records with fewer than three previous comparable observations retain `NULL` expected values and `NULL` forecast method. This is normal for early observations and sparse station/hour combinations.
+
+Standalone and LangGraph workers create a `demand` row in `agent_runs`, set it to `running`, commit that row, execute the calculation, and then mark it `completed` or `failed`. The completed worker stores input range, processed baseline count, and result JSON.
+
+### 5.2 Anomaly Detection Agent
+
+- Implementation: [agents/anomaly/agent.py](agents/anomaly/agent.py)
+- Standalone entry point: [agents/anomaly/worker.py](agents/anomaly/worker.py)
+
+The agent evaluates only metrics whose `forecast_method` equals `weekday_hour_historical_mean_min3` and which have non-NULL pickup and return baselines.
+
+#### Formula
+
+For each pickup or return dimension:
+
+```text
+absolute_difference = abs(observed - expected)
+
+anomaly_score =
+    abs(observed - expected)
+    / greatest(abs(observed), abs(expected), 1)
+```
+
+The score is symmetric and nominally ranges from 0 to 1. It requires both:
+
+- `absolute_difference >= 3.0`
+- `anomaly_score >= 0.25`
+
+Default severity thresholds are:
+
+| Score range | Severity |
 |---|---|
-| `data/processed/trips` | Validated and cleaned trip records |
-| `data/processed/events` | Pickup and return events derived from trips |
-| `data/processed/hourly_metrics` | Station-level hourly pickup, return, and net-flow metrics |
-| `data/processed/stations` | Distinct station identifiers, names, and coordinates |
+| 0.40 to less than 0.60 | medium |
+| 0.60 to less than 0.80 | high |
+| 0.80 and above | critical |
+| At least the minimum thresholds but below 0.40 | low |
 
-The hourly metric fields include:
+An observation where pickup or return differs from its baseline produces one of:
+
+- `pickup_spike`
+- `pickup_drop`
+- `return_spike`
+- `return_drop`
+
+The agent inserts one row per qualifying metric/dimension into `station_anomalies`, including observed, expected, score, severity, description, and JSON evidence. `detected_at` uses PostgreSQL's current timestamp. The anomaly evidence stores the UTC bucket, New York local bucket, thresholds, and forecast method.
+
+The agent requires a non-NULL caller `agent_run_id`. It updates the corresponding row in `agent_runs` as `completed` or `failed`. Repeated runs insert new anomaly history; they do not create a current-anomaly-only table.
+
+### 5.3 Recommendation Agent
+
+- Implementation: [agents/recommendation/agent.py](agents/recommendation/agent.py)
+- Standalone entry point: [agents/recommendation/worker.py](agents/recommendation/worker.py)
+
+The recommendation agent:
+
+1. Requires at least one completed Anomaly Agent run.
+2. Uses the latest completed anomaly run.
+3. Finds the latest station-hour snapshot that contains at least 10 stations with both baselines.
+4. Falls back to a snapshot containing at least two eligible stations for smaller datasets.
+5. Calculates historical actual net flow and historical expected net flow:
+
+```text
+actual net_flow = return_count - pickup_count
+expected net_flow = expected_returns - expected_pickups
+flow_deviation = actual net_flow - expected net_flow
+```
+
+A station is a source candidate when:
+
+- `flow_deviation >= 2.0`
+- It has at least one anomaly signal from `return_spike` or `pickup_drop`
+- The anomaly is medium, high, or critical
+
+A station is a target candidate when:
+
+- `flow_deviation <= -2.0`
+- It has at least one anomaly signal from `pickup_spike` or `return_drop`
+- The anomaly is medium, high, or critical
+
+The geographic distance is calculated with the Haversine formula and an Earth radius of 6371.0088 km. Pairs farther than 2.0 km are excluded. The source and target must be different stations.
+
+The transferable quantity is the minimum of the source surplus and target deficit. The suggested count is:
+
+```text
+floor(min(actual surplus, absolute deficit))
+limited to 10 bikes
+```
+
+Pairs are excluded below 2 bikes.
+
+Pair score:
+
+```text
+pressure_component = min(transferable / 10, 1)
+severity_component =
+    (source severity weight + target severity weight) / 8
+proximity_component = max(0, 1 - distance_km / 2)
+
+priority_score =
+    35 * pressure_component +
+    40 * severity_component +
+    25 * proximity_component
+```
+
+The severity weights are low = 1, medium = 2, high = 3, and critical = 4. Priority bands are:
+
+- Score 75 or more: `high`
+- Score 50 to less than 75: `medium`
+- Score below 50: `low`
+
+Pairs are sorted by descending score, descending bike count, and ascending distance. One transfer is selected per source station and one per target station in the current snapshot. The maximum is 50 recommendations.
+
+The agent checks for an existing row with the same source metric and target metric, even though the implementation comment calls this pending duplicate prevention. It is a pair-level check rather than a status-restricted pending-only check. New rows use status `pending`.
+
+The recommendation is a historical redistribution suggestion, not confirmation of real-time bicycle inventory. The source station's `available_bikes` field is the calculated historical net-flow pressure, not an actual station snapshot.
+
+---
+
+## 6. LangGraph and Kafka Integration
+
+### LangGraph
+
+The shared [coordinator/state.py](coordinator/state.py) state is a `TypedDict` containing:
+
+- `pipeline_id`
+- `requested_at`
+- `demand_result`
+- `anomaly_result`
+- `recommendation_result`
+- `pipeline_status`
+- `pipeline_error`
+
+The graph compiled in [coordinator/graph.py](coordinator/graph.py) is:
+
+```mermaid
+flowchart LR
+    START --> Demand[demand]
+    Demand --> Anomaly[anomaly]
+    Anomaly --> Recommendation[recommendation]
+    Recommendation --> Complete[complete]
+    Complete --> END
+```
+
+Each node calls [coordinator/agent_execution.py](coordinator/agent_execution.py), which opens a PostgreSQL connection, inserts a running `agent_runs` row, runs the agent, commits completed state, and updates `failed` state on exceptions.
+
+Individual agent execution IDs are:
+
+- Added to each node result as `agent_run_id`.
+- Stored under `demand_result`, `anomaly_result`, and `recommendation_result` in LangGraph state.
+- Summarized by the `complete` node as `demand_run_id`, `anomaly_run_id`, and `recommendation_run_id`.
+- Published in pipeline and stage events.
+
+There is no conditional graph branch or retry graph. An exception leaves execution in the worker's failure path rather than continuing to later nodes. LangGraph is used instead of a monolithic script because it makes state, node responsibilities, execution order, and stage events explicit.
+
+### Apache Kafka
+
+The request and event configuration is defined in [coordinator/worker.py](coordinator/worker.py) and [kafka/events.py](kafka/events.py).
+
+| Setting | Default | Compose container value |
+|---|---|---|
+| Request topic | `bikeflow.pipeline.requests` | `bikeflow.pipeline.requests` |
+| Event topic | `bikeflow.agent.events` | `bikeflow.agent.events` |
+| Consumer group | `bikeflow-langgraph-coordinator` | `bikeflow-langgraph-coordinator` |
+| Host bootstrap | `localhost:29092` or `localhost:9092` depending on context | Kafka container uses `kafka:9092` |
+| External listener | Docker host: `localhost:29092` | `29092:29092` |
+| Internal listener | Container network: `kafka:9092` | `9092` |
+
+The request producer uses:
+
+- Idempotence enabled.
+- Acks set to `all`.
+- A 15-second message timeout.
+- Pipeline ID as the Kafka key.
+
+An example request:
+
+```json
+{
+  "event_type": "pipeline.requested",
+  "pipeline_id": "unique-uuid",
+  "requested_at": "2026-12-04T12:00:00+00:00",
+  "workflow": "demand_anomaly_recommendation"
+}
+```
+
+The worker:
+
+- Auto-resets to earliest uncommitted message.
+- Uses manual synchronous offset commits.
+- Disables auto commit.
+- Creates a pipeline ID if one is absent.
+- Executes the graph for a valid `pipeline.requested` message.
+- Commits after successful graph completion.
+- Commits failed requests after publishing `pipeline.failed`, to avoid endless replay.
+- Ignores unsupported event types after committing their offsets.
+
+Published event types include:
+
+- `agent.completed` for Demand, Anomaly, and Recommendation.
+- `pipeline.completed`.
+- `pipeline.failed`.
+
+Event publication is best-effort. PostgreSQL `agent_runs` rows remain authoritative; event delivery failure is logged and does not replace committed database stage outcomes.
+
+Kafka provides asynchronous decoupling and event transport. LangGraph provides workflow state and execution control. These responsibilities are separate.
+
+---
+
+## 7. PostgreSQL Database Design
+
+```mermaid
+erDiagram
+    STATIONS ||--o{ STATION_HOURLY_METRICS : has
+    STATIONS ||--o{ STATION_ANOMALIES : has
+    STATION_HOURLY_METRICS ||--o{ STATION_ANOMALIES : explains
+    AGENT_RUNS ||--o{ STATION_ANOMALIES : tracks
+    STATIONS ||--o{ RECOMMENDATIONS : source
+    STATIONS ||--o{ RECOMMENDATIONS : target
+    STATION_HOURLY_METRICS ||--o{ RECOMMENDATIONS : source_metric
+    STATION_HOURLY_METRICS ||--o{ RECOMMENDATIONS : target_metric
+    AGENT_RUNS ||--o{ RECOMMENDATIONS : tracks
+```
+
+### Tables
+
+| Table | Purpose | Key / relationships |
+|---|---|---|
+| `stations` | Station identity and coordinates | `station_id TEXT PRIMARY KEY` |
+| `station_hourly_metrics` | Observed and forecast station-hour activity | Identity `metric_id`; FK `station_id`; unique `(station_id, bucket_start)` |
+| `station_anomalies` | One anomaly row per unusual metric/dimension | Identity `anomaly_id`; FKs to station, metric, and agent run |
+| `recommendations` | Pending or resolved redistribution suggestions | Identity `recommendation_id`; source/target station FKs and metric FKs |
+| `agent_runs` | Demand, anomaly, and recommendation lifecycle records | UUID primary key |
+| `processing_runs` | Spark or other processing component lifecycle records | UUID primary key |
+
+### `stations`
+
+- `station_id`: text identifier, because source station IDs are not guaranteed to be numeric.
+- `station_name`, `latitude`, `longitude`.
+- `created_at`, `updated_at` as timezone-aware timestamps.
+
+### `station_hourly_metrics`
+
+- `metric_id`: identity primary key.
+- `station_id`: foreign key to `stations`.
+- `bucket_start`: `TIMESTAMPTZ`.
+- `pickup_count`, `return_count`, `net_flow`.
+- `net_flow = return_count - pickup_count`.
+- `expected_pickups`, `expected_returns`.
+- `forecast_method`.
+
+The unique constraint prevents duplicate station/hour rows.
+
+### `station_anomalies`
+
+Stores `anomaly_type`, observed and expected values, normalized score, severity, description, JSON evidence, metric, station, and agent run. Severity is constrained to `low`, `medium`, `high`, or `critical`.
+
+Indexes cover station/time and severity.
+
+### `recommendations`
+
+Stores source/target stations and metrics, priority score and priority, bike count, explanation, evidence, status, and agent run. Priority is constrained to low/medium/high/critical and status to pending/accepted/rejected/completed. A check prevents identical source and target stations.
+
+Indexes cover priority/score and creation time.
+
+### `agent_runs`
+
+Tracks `demand`, `anomaly`, or `recommendation` with:
+
+- Running lifecycle status
+- Input window
+- Records processed
+- Result JSON
+- Error text
+- Start and completion timestamps
+
+Allowed statuses are `pending`, `running`, `completed`, and `failed`.
+
+### `processing_runs`
+
+Tracks component, status, processed record count, timestamps, and errors for preprocessing jobs.
+
+### Connection configuration
+
+[database/connection.py](database/connection.py) reads:
+
+- `POSTGRES_HOST`
+- `POSTGRES_PORT`
+- `POSTGRES_DB`
+- `POSTGRES_USER`
+- `POSTGRES_PASSWORD`
+
+The host-side default is `127.0.0.1:5433`. Docker Compose overrides the worker with `postgres:5432`.
+
+---
+
+## 8. Data Pipeline and Dataset
+
+### Source data
+
+The repository example dataset is August 2026 Citi Bike trip data stored as `data/raw/2026-08-citibike-tripdata.zip`. The script extracts CSVs into `data/extracted/` and writes processed datasets into `data/processed/`.
+
+Source fields include trip ID, start/end timestamps, station IDs/names, coordinates, and rider category.
+
+### Spark transformations
+
+[ingestion/preprocess.py](ingestion/preprocess.py) performs:
+
+- ZIP extraction.
+- Explicit absolute CSV discovery.
+- Header and schema inference.
+- Selection of required columns.
+- Naive timestamp parsing.
+- Null and duplicate-trip removal.
+- Duration validation from greater than zero through 24 hours.
+- Coordinate validation.
+- Clean trip Parquet output.
+- Pickup/return event union.
+- Hourly station aggregation.
+- Station extraction and deduplication.
+
+Outputs:
+
+- `data/processed/trips`
+- `data/processed/events`
+- `data/processed/hourly_metrics`
+- `data/processed/stations`
+
+### Hourly metrics schema
+
+The Parquet hourly dataset contains:
 
 - `station_id`
 - `bucket_start`
@@ -120,435 +619,711 @@ The hourly metric fields include:
 - `return_count`
 - `net_flow`
 
-The net-flow calculation is:
+PostgreSQL additionally stores:
 
-```text
-net_flow = return_count - pickup_count
-```
+- `expected_pickups`
+- `expected_returns`
+- `forecast_method`
 
-### Current processed-data counts
+### Zero-activity hours
 
-The following counts were verified during the current development session:
+The current Spark preprocessing implementation emits only station-hour rows produced by pickup or return events. It does not generate missing zero-activity station-hours.
 
-| Item | Count |
-|---|---:|
-| Stations | 2,474 |
-| Existing station-hour metric rows | 1,195,771 |
-| Distinct hourly timestamps in the initial processed dataset | 753 |
+The live database currently contains the expected 1,749,869 station-hour records, so a SQL backfill was applied or the database was otherwise populated to complete station-specific ranges. This README does not describe that backfill as part of [ingestion/preprocess.py](ingestion/preprocess.py): future preprocessing rebuilds need to generate zero hours in the pipeline or include an equivalent repeatable load/backfill step. The station range is bounded by each station's first and last observed event and does not prove continuous station availability for the entire range.
 
-The trip/event processing pipeline validates required fields, parses timestamps, removes invalid or duplicate trips, filters implausible trip durations, and derives pickup and return events.
+### Timezone handling
 
----
+Original Citi Bike timestamps are New York local wall-clock values without timezone suffixes.
 
-## 4. Timezone Handling and Database Timestamp Correction
-
-Timezone handling is important because the source CSV timestamps do not include a timezone suffix. Citi Bike timestamps represent New York local time.
-
-### Issue identified
-
-The original Spark session used its default timezone (`America/Toronto` on the development machine). The Parquet `bucket_start` field was a timezone-naive timestamp. The initial database loader passed that naive Python datetime directly to PostgreSQL.
-
-The PostgreSQL session timezone was `Etc/UTC`, so PostgreSQL interpreted the naive local timestamp as UTC. For example, the initial database value `2026-07-31 13:00:00+00` displayed as `09:00` in New York, even though the corresponding source/Parquet time represented `13:00` New York time.
-
-### Correction completed
-
-The existing `station_hourly_metrics.bucket_start` values were corrected in PostgreSQL by interpreting their original wall-clock values as `America/New_York` and converting them to UTC instants. The update was performed in place, preserving existing `metric_id` values. A backup table was created before the update:
-
-```text
-station_hourly_metrics_backup_tz_20261202
-```
-
-The correction was verified. The expected corrected range is:
-
-| Field | Correct value |
-|---|---|
-| Earliest UTC timestamp | `2026-07-31 17:00:00+00` |
-| Latest UTC timestamp | `2026-09-01 03:00:00+00` |
-| Earliest New York local timestamp | `2026-07-31 13:00:00` |
-| Latest New York local timestamp | `2026-08-31 23:00:00` |
-
-The one-hour date boundary difference is expected: 11:00 PM on August 31 in New York is 3:00 AM on September 1 in UTC during daylight saving time.
-
-### Required safeguards for future preprocessing and reloads
-
-Use an explicit timezone in the Spark session rather than relying on the computer's default:
+Spark explicitly configures:
 
 ```python
 .config("spark.sql.session.timeZone", "America/New_York")
 ```
 
-When reading a timezone-naive Parquet `bucket_start` in the Python database loader, interpret it as New York local time before sending it to PostgreSQL. For example:
+It also sets `SPARK_LOCAL_IP=127.0.0.1`, `spark.driver.host=127.0.0.1`, and `spark.driver.bindAddress=0.0.0.0`.
+
+The database stores `TIMESTAMPTZ` values as UTC-backed PostgreSQL instants. [database/repository.py](database/repository.py) attaches `America/New_York` to naive Parquet timestamps before insertion:
 
 ```python
-from zoneinfo import ZoneInfo
-
-NY_TIMEZONE = ZoneInfo("America/New_York")
-
-# For a timezone-naive datetime read from Parquet:
 bucket_start = row["bucket_start"].replace(tzinfo=NY_TIMEZONE)
 ```
 
-**Important:** The existing PostgreSQL timestamps have already been corrected. Do not apply the four-hour correction again. Before running a future full reload, confirm that the Spark timezone and timezone-aware loader conversion are both in place. A reload should also reconcile stale rows rather than relying only on `ON CONFLICT`, which updates matching rows but does not remove rows absent from a new dataset.
+Before a reload, verify existing timestamp values rather than reapplying the correction twice.
 
 ---
 
-## 5. PostgreSQL Database
+## 9. Docker and Containerization
 
-BikeFlow uses PostgreSQL for persistent station, metric, agent, anomaly, and recommendation data.
+### Dockerfile
 
-### Development database connection
+[Dockerfile](Dockerfile) is the Spark/preprocessing image:
 
-The Docker PostgreSQL container is named:
+- Python 3.11 slim Debian base.
+- Java 17 headless JRE.
+- Java home and PATH configuration.
+- Dependencies from `requirements-docker.txt`.
+- Spark and PySpark workload.
+- Default command runs `ingestion/preprocess.py`.
+
+### Dockerfile.agent
+
+[Dockerfile.agent](Dockerfile.agent) is the agent/workflow image:
+
+- Python 3.11 slim Debian base.
+- Dependencies from `requirements-agent.txt`.
+- Copies agents, database, coordinator, Kafka, and tests.
+- Default command runs `coordinator.worker`.
+
+It includes LangGraph, psycopg2-binary, python-dotenv, and confluent-kafka.
+
+### Compose services
+
+| Service | Role |
+|---|---|
+| `postgres` | PostgreSQL 16, host port 5433 to container port 5432, persistent named volume |
+| `kafka` | Apache Kafka 4.4.0 broker/controller, external host port 29092, internal port 9092 |
+| `spark-preprocess` | Profile `preprocess`; builds Spark image and mounts the repository at `/app` |
+| `workflow-worker` | Builds agent image and runs the long-lived Kafka/LangGraph worker |
+
+PostgreSQL uses the external Docker volume:
 
 ```text
-bikeflow-postgres
+bikeflow_postgres_data
 ```
 
-The host port is `5433`, mapped to PostgreSQL's container port `5432`. A native Windows PostgreSQL installation uses host port `5432`, which is why the Docker container is exposed on `5433`.
+Do not remove it during normal shutdown.
 
-The `.env` file contains local connection settings. Do not commit credentials. The expected variable names are:
+The worker waits for healthy PostgreSQL and Kafka containers. PostgreSQL health uses `pg_isready`. Kafka health lists topics through the broker's internal listener.
+
+### Compose versus one-off execution
+
+```powershell
+docker compose up -d
+```
+
+Starts services normally. It is appropriate for the long-running `workflow-worker` and infrastructure services.
+
+```powershell
+docker compose run --rm spark-preprocess
+docker compose run --rm workflow-worker python -m agents.demand.worker
+```
+
+Runs a one-off service container and removes it afterward. Compose service overrides replace the default command.
+
+---
+
+## 10. Environment Variables and Setup
+
+### Variables used by the code
+
+| Variable | Purpose | Host-side example |
+|---|---|---|
+| `POSTGRES_HOST` | PostgreSQL host | `127.0.0.1` |
+| `POSTGRES_PORT` | PostgreSQL host port | `5433` |
+| `POSTGRES_DB` | Database name | `bikeflow` |
+| `POSTGRES_USER` | Database user | `postgres` |
+| `POSTGRES_PASSWORD` | Database password | Set locally; never commit |
+| `KAFKA_BOOTSTRAP_SERVERS` | Kafka broker address | `localhost:29092` on host |
+| `KAFKA_REQUEST_TOPIC` | Pipeline request topic | `bikeflow.pipeline.requests` |
+| `KAFKA_EVENT_TOPIC` | Lifecycle event topic | `bikeflow.agent.events` |
+| `KAFKA_COORDINATOR_GROUP` | Worker consumer group | `bikeflow-langgraph-coordinator` |
+| `APP_ENV` | Application environment label | `development` |
+| `LOG_LEVEL` | Python worker log level | `INFO` |
+
+Compose sets host/container differences itself:
+
+- Host PostgreSQL: `127.0.0.1:5433`.
+- Worker PostgreSQL: `postgres:5432`.
+- Host Kafka: `localhost:29092`.
+- Worker Kafka: `kafka:9092`.
+
+Use [.env.example](.env.example) as a template. Never commit a real `.env`.
+
+### Windows PowerShell setup
+
+```powershell
+git clone https://github.com/jevin-sutariya/BikeFlow.git
+cd BikeFlow
+git switch features/agent-implementation
+
+Copy-Item .env.example .env
+notepad .env
+```
+
+Configure the real `.env` for host-side use:
 
 ```env
 POSTGRES_HOST=127.0.0.1
 POSTGRES_PORT=5433
 POSTGRES_DB=bikeflow
 POSTGRES_USER=postgres
-POSTGRES_PASSWORD=your_password
-KAFKA_BOOTSTRAP_SERVERS=localhost:9092
+POSTGRES_PASSWORD=<set-local-password>
+KAFKA_BOOTSTRAP_SERVERS=localhost:29092
+KAFKA_REQUEST_TOPIC=bikeflow.pipeline.requests
+KAFKA_EVENT_TOPIC=bikeflow.agent.events
+KAFKA_COORDINATOR_GROUP=bikeflow-langgraph-coordinator
 APP_ENV=development
+LOG_LEVEL=INFO
 ```
 
-Use `.env.example` as a safe template and keep the real `.env` file out of Git.
-
-### Database tables
-
-| Table | Purpose |
-|---|---|
-| `stations` | Station identifiers, names, coordinates, and timestamps |
-| `station_hourly_metrics` | Observed hourly pickups, returns, net flow, and expected demand |
-| `station_anomalies` | Detected anomalies and supporting evidence |
-| `recommendations` | Suggested bike redistribution actions |
-| `agent_runs` | Execution history and result summaries for agents |
-| `processing_runs` | Execution history for data-processing components |
-
-Important relationships include:
-
-- `station_hourly_metrics.station_id` references `stations.station_id`.
-- `station_hourly_metrics` has a unique constraint on `(station_id, bucket_start)`.
-- `station_anomalies` references its station, metric, and agent run.
-- `recommendations` references source/target stations, source/target metrics, and its agent run.
-
-### Verified database state before zero-hour completion
-
-The following database counts were verified after the timestamp correction and before the proposed missing-hour insertion:
-
-| Table | Rows |
-|---|---:|
-| `stations` | 2,474 |
-| `station_hourly_metrics` | 1,195,771 |
-| `station_anomalies` | 0 |
-| `recommendations` | 0 |
-| `agent_runs` | 2 |
-
-The two `agent_runs` records correspond to the initial leave-one-out Demand Agent run and the later historical-only Demand Agent run.
-
----
-
-## 6. Missing Station-Hour Records – Identified, Not Yet Filled
-
-The current hourly aggregation creates a row only when a station has at least one pickup or return event during an hour. Therefore, a missing station-hour is not explicitly represented as a zero-activity hour.
-
-A PostgreSQL query generated the expected hourly range independently for each station, from that station's first observed hour to its last observed hour. It did not assume every station was active for the full month.
-
-The measured result was:
-
-| Measurement | Rows |
-|---|---:|
-| Expected station-hours within station-specific ranges | 1,749,869 |
-| Existing station-hour rows | 1,195,771 |
-| Missing station-hour rows | 554,098 |
-| Missing share | Approximately 31.66% |
-
-### Planned correction
-
-Insert the missing station-hour records with:
-
-```text
-pickup_count = 0
-return_count = 0
-net_flow = 0
-expected_pickups = NULL
-expected_returns = NULL
-forecast_method = NULL
-```
-
-The insertion SQL has been prepared, but **the missing-hour rows have not yet been confirmed as inserted**. The current database counts and Demand Agent results in this README are from before that insertion.
-
-After inserting the rows, verify the metric count and zero-activity rows, rerun the Demand Agent, and confirm that the forecast coverage changes as expected.
-
-The long-term preprocessing pipeline should generate these station-hour rows itself so that future rebuilds and database reloads do not recreate the gap. The station-specific first-to-last-event range is a practical approximation; it does not prove that a station was continuously installed and available throughout that entire interval.
-
----
-
-## 7. Demand Analysis Agent
-
-The Demand Agent calculates expected station pickups and returns using historical observations from the same station, weekday, and local hour.
-
-### Current forecasting logic
-
-The current implementation uses a historical-only rolling window:
-
-```sql
-PARTITION BY
-    station_id,
-    local_day_of_week,
-    local_hour
-ORDER BY
-    bucket_start,
-    metric_id
-ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-```
-
-The expected values are calculated separately:
-
-```text
-expected_pickups = average of previous pickup_count observations
-expected_returns = average of previous return_count observations
-```
-
-A baseline is written only when at least three previous observations are available. The current observation and all future observations are excluded. Local weekday and hour are derived using `America/New_York`.
-
-Current forecast method identifier:
-
-```text
-weekday_hour_historical_mean_min3
-```
-
-### Why historical-only forecasting is used
-
-The earlier implementation used a leave-one-out average. It excluded the current observation but included observations from later dates. That is suitable for retrospective comparison but introduces future-data leakage when simulating online forecasting.
-
-The current historical-only implementation is more appropriate for a real-time-style workflow because each record uses only observations that would have been available before that hour.
-
-### Latest completed Demand Agent run
-
-The latest run completed successfully with these results, before missing station-hours were inserted:
-
-| Metric | Result |
-|---|---:|
-| Total metric rows | 1,195,771 |
-| Rows updated | 1,195,771 |
-| Rows with a usable baseline | 268,428 |
-| Rows without a usable baseline | 927,343 |
-| Baseline coverage | Approximately 22.45% |
-| Minimum previous observations | 3 |
-| Timezone | `America/New_York` |
-| Forecast method | `weekday_hour_historical_mean_min3` |
-
-The lower coverage compared with the earlier implementation is expected because future observations are no longer allowed in a baseline. The missing station-hours can also reduce or distort historical coverage until zero-activity records are added.
-
-### Run the Demand Agent
-
-From the project root, with the virtual environment activated and PostgreSQL available:
+Create a host virtual environment:
 
 ```powershell
-python -m agents.demand.worker
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-The worker creates an `agent_runs` record, runs the agent, stores its result summary and status, and handles failures. Transaction management is handled by the worker; the agent itself does not commit.
+The repository has separate full and container dependency files. Use `requirements-agent.txt` for agent-container dependencies and `requirements-docker.txt` for the Spark image.
 
-### Verify Demand Agent results
+### Docker setup
+
+```powershell
+docker compose build
+docker compose up -d postgres kafka
+docker compose ps
+```
+
+Initialize or update the schema:
+
+```powershell
+Get-Content database/schema.sql |
+  docker exec -i bikeflow-postgres psql -U postgres -d bikeflow
+```
+
+Run preprocessing:
+
+```powershell
+docker compose run --rm spark-preprocess
+```
+
+Load processed Parquet data host-side:
+
+```powershell
+python -m database.repository
+```
+
+---
+
+## 11. Issues Encountered and Solutions
+
+### Spark invalid Windows hostname/network
+
+**Symptom:** Spark reported an invalid Spark URL or could not bind its driver under Windows networking.
+
+**Root cause:** The Spark driver advertised or resolved through a Windows host name instead of an explicit loopback address.
+
+**Solution:** Set `SPARK_LOCAL_IP=127.0.0.1` and configure `spark.driver.host=127.0.0.1` plus `spark.driver.bindAddress=0.0.0.0`.
+
+**Verification:**
+
+```powershell
+docker compose run --rm spark-preprocess
+```
+
+The preprocessing command should reach `All preprocessing completed successfully.` without a Spark URL binding error.
+
+### Spark used the wrong timezone
+
+**Symptom:** Spark/bucket timestamps did not match New York wall-clock times.
+
+**Root cause:** The session inherited an unrelated machine timezone.
+
+**Solution:** Explicitly set `spark.sql.session.timeZone=America/New_York`.
+
+**Verification:**
 
 ```sql
 SELECT
-    COUNT(*) AS total_metrics,
-    COUNT(*) FILTER (
-        WHERE forecast_method =
-            'weekday_hour_historical_mean_min3'
-    ) AS metrics_with_baseline,
-    COUNT(*) FILTER (
-        WHERE forecast_method IS NULL
-    ) AS metrics_without_baseline
+    MIN(bucket_start),
+    MAX(bucket_start),
+    MIN(bucket_start AT TIME ZONE 'America/New_York'),
+    MAX(bucket_start AT TIME ZONE 'America/New_York')
 FROM station_hourly_metrics;
 ```
 
-Inspect recent executions:
+### Naive Parquet timestamps became UTC wall-clock values
+
+**Symptom:** PostgreSQL values appeared several hours offset from New York source times.
+
+**Root cause:** The timezone-naive Parquet datetime was interpreted in PostgreSQL's UTC session timezone.
+
+**Solution:** Attach `America/New_York` to each naive Parquet datetime before inserting it. Existing records must be corrected once with explicit timezone conversion rather than repeatedly applying the correction.
+
+**Verification:**
+
+```sql
+SELECT bucket_start,
+       bucket_start AT TIME ZONE 'America/New_York' AS local_time
+FROM station_hourly_metrics
+ORDER BY bucket_start
+LIMIT 10;
+```
+
+### Missing zero-activity station-hours
+
+**Symptom:** The original hourly aggregation omitted station-hours with no pickup or return event.
+
+**Root cause:** Aggregation emitted only observed event combinations.
+
+**Solution/status:** A station-specific SQL backfill can generate missing hours between each station's first and last event and insert zero pickup/return/net-flow rows. The live database was verified with 1,749,869 metric rows. However, [ingestion/preprocess.py](ingestion/preprocess.py) still does not generate those rows automatically.
+
+**Verification:**
+
+```sql
+SELECT COUNT(*), COUNT(*) FILTER (WHERE pickup_count = 0 AND return_count = 0)
+FROM station_hourly_metrics;
+```
+
+### Future data leakage in demand baselines
+
+**Symptom:** The earlier leave-one-out baseline could include observations later than the target observation.
+
+**Root cause:** The window was not strictly past-only.
+
+**Solution:** Use a window of all preceding rows only:
+
+```sql
+ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+```
+
+**Verification:** For a baseline record, confirm it uses only earlier matching weekday/hour observations by reviewing the demand agent implementation and rerunning demand calculation from a controlled dataset.
+
+### Insufficient demand baseline samples
+
+**Symptom:** Many expected-demand fields are `NULL`.
+
+**Root cause:** A station/weekday/local-hour partition has fewer than three previous observations.
+
+**Solution:** This is expected behavior, not a SQL failure. Use at least three observations or improve station-hour coverage.
+
+**Verification:**
+
+```sql
+SELECT
+    COUNT(*) AS total,
+    COUNT(expected_pickups) AS pickup_baselines,
+    COUNT(*) FILTER (WHERE expected_pickups IS NULL) AS missing_baselines
+FROM station_hourly_metrics;
+```
+
+### Anomaly SQL percent formatting
+
+**Symptom:** Psycopg2 reported SQL interpolation or operator errors in anomaly description formatting.
+
+**Root cause:** Psycopg2 interpreted `%` as a Python-style query parameter marker.
+
+**Solution:** Escape a literal percent sign in the SQL text as `%%`.
+
+**Verification:** Run the Anomaly Agent and confirm it returns `anomalies_detected` and writes rows rather than failing during SQL execution.
+
+### Docker image did not reflect source edits
+
+**Symptom:** Rebuilt containers continued to execute old Python code.
+
+**Root cause:** Docker reused an earlier image layer rather than copying updated source files.
+
+**Solution:**
+
+```powershell
+docker compose build --no-cache workflow-worker
+docker compose up -d --force-recreate workflow-worker
+```
+
+A normal image rebuild after source changes is:
+
+```powershell
+docker compose build
+docker compose up -d --force-recreate
+```
+
+### Recommendation agent undefined counter
+
+**Symptom:** Recommendation execution failed or could not report skipped existing records.
+
+**Root cause:** `skipped_existing_pending` was referenced without an initialized counter.
+
+**Solution:** Initialize `skipped_existing_pair = 0` and increment it when the source/target metric pair already exists.
+
+**Verification:**
+
+```sql
+SELECT result_summary->>'recommendations_skipped_existing_pending'
+FROM agent_runs
+WHERE agent_name = 'recommendation'
+ORDER BY started_at DESC
+LIMIT 1;
+```
+
+---
+
+## 12. Execution Commands and Examples
+
+### Start infrastructure
+
+```powershell
+docker compose up -d postgres kafka
+docker compose ps
+docker compose logs --tail=100 postgres kafka
+```
+
+### Run demand agent
+
+Host virtual environment:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m agents.demand.worker
+```
+
+Inside Compose:
+
+```powershell
+docker compose run --rm workflow-worker python -m agents.demand.worker
+```
+
+### Run anomaly agent
+
+```powershell
+python -m agents.anomaly.worker
+```
+
+Or:
+
+```powershell
+docker compose run --rm workflow-worker python -m agents.anomaly.worker
+```
+
+### Run recommendation agent
+
+```powershell
+python -m agents.recommendation.worker
+```
+
+Or:
+
+```powershell
+docker compose run --rm workflow-worker python -m agents.recommendation.worker
+```
+
+### Start Kafka/LangGraph worker
+
+```powershell
+docker compose up -d workflow-worker
+docker compose logs -f workflow-worker
+```
+
+### Submit full pipeline
+
+Host-side:
+
+```powershell
+python -m coordinator.submit --pipeline-id demo-001
+```
+
+Inside Compose:
+
+```powershell
+docker compose run --rm workflow-worker python -m coordinator.submit --pipeline-id demo-001
+```
+
+### Monitor Kafka events
+
+Host-side:
+
+```powershell
+python -m kafka.read_events --timeout 60 --from-beginning
+```
+
+Inside Compose:
+
+```powershell
+docker compose run --rm workflow-worker python -m kafka.read_events --timeout 60 --from-beginning
+```
+
+### View workflow logs
+
+```powershell
+docker compose logs -f workflow-worker
+docker compose logs --tail=200 workflow-worker
+docker compose ps
+```
+
+### Verify agent runs
 
 ```sql
 SELECT
     agent_name,
     status,
     records_processed,
-    input_window_start,
-    input_window_end,
     result_summary,
     started_at,
-    completed_at
+    completed_at,
+    error_message
 FROM agent_runs
-ORDER BY started_at DESC
-LIMIT 5;
+ORDER BY started_at DESC;
 ```
 
-Inspect sample forecasts in New York local time:
+### Count anomalies
+
+```sql
+SELECT severity, COUNT(*)
+FROM station_anomalies
+GROUP BY severity
+ORDER BY severity;
+
+SELECT anomaly_type, COUNT(*)
+FROM station_anomalies
+GROUP BY anomaly_type
+ORDER BY anomaly_type;
+```
+
+### Count recommendations
+
+```sql
+SELECT priority, status, COUNT(*)
+FROM recommendations
+GROUP BY priority, status
+ORDER BY priority, status;
+```
+
+### Inspect failures
 
 ```sql
 SELECT
-    station_id,
-    bucket_start AT TIME ZONE 'America/New_York' AS local_time,
-    pickup_count,
-    expected_pickups,
-    return_count,
-    expected_returns,
-    forecast_method
-FROM station_hourly_metrics
-WHERE forecast_method =
-    'weekday_hour_historical_mean_min3'
-ORDER BY bucket_start
-LIMIT 15;
+    agent_name,
+    agent_run_id,
+    error_message,
+    started_at,
+    completed_at
+FROM agent_runs
+WHERE status = 'failed'
+ORDER BY started_at DESC;
 ```
+
+### Stop containers safely
+
+```powershell
+docker compose stop
+```
+
+To remove containers while preserving the named PostgreSQL volume:
+
+```powershell
+docker compose down
+```
+
+Do not use `docker compose down -v` as a normal shutdown command.
 
 ---
 
-## 8. Development Environment and Useful Commands
+## 13. Current Implementation Status
 
-The project is developed on Windows using PowerShell, VS Code, Python, and Docker Desktop.
+The live database was checked on December 4, 2026. Counts are point-in-time evidence and can change with further runs.
 
-### Activate the Python virtual environment
+| Status | Feature | Evidence |
+|---|---|---|
+| Completed | Historical CSV/Spark preprocessing | Parquet trips, events, hourly metrics, and stations |
+| Completed | PostgreSQL schema | Six implementation tables and indexes |
+| Completed | Explicit New York Spark timezone | `preprocess.py` session configuration |
+| Completed | Naive Parquet timestamp attachment | `database/repository.py` uses `America/New_York` |
+| Completed | Station-hour backfill in live database | 1,749,869 metric rows verified |
+| Completed | Demand Agent | 544,642 baseline records in the latest recorded run |
+| Completed | Anomaly Agent | 145,552 anomalies in a recorded execution |
+| Completed | Recommendation Agent | 50 pending recommendations verified |
+| Completed | LangGraph sequential graph | Demand -> Anomaly -> Recommendation -> complete |
+| Completed | Kafka request worker | Kafka request and event integration |
+| Completed | Kafka event reader | Temporary unique inspector consumer group |
+| Completed | Agent run tracking | Demand, anomaly, and recommendation lifecycle rows |
+| Partially implemented | Missing-hour preprocessing | Backfill exists in database state, but Spark output does not generate zero-hour rows |
+| Partially implemented | Dashboard | Directory/file placeholder is present; no UI |
+| Partially implemented | API | Directory/file placeholder is present; no routes |
+| Partially implemented | Automated tests | One recommendation unit-test file |
+| Partially implemented | Kafka failure handling | Worker commits failed requests and publishes failure events, but has no retry/DLQ system |
+| Planned | Live station inventory | Not present in source data |
+| Planned | Real-time Citi Bike ingestion | Not implemented |
+| Planned | Recommendation acceptance/completion workflow | Status values exist, but UI/process automation does not |
+| Planned | Monitoring and operational dashboards | Not implemented |
+
+### Implementation-status table
+
+| Feature | Completed | Partially Implemented | Planned |
+|---|---:|---:|---:|
+| Data preprocessing | Yes |  |  |
+| PostgreSQL persistence | Yes |  |  |
+| Demand Agent | Yes |  |  |
+| Anomaly Agent | Yes |  |  |
+| Recommendation Agent | Yes |  |  |
+| LangGraph workflow | Yes |  |  |
+| Kafka integration | Yes |  |  |
+| Zero-hour generation |  | Yes |  |
+| API |  |  | Yes |
+| Dashboard |  |  | Yes |
+| Automated tests |  | Yes |  |
+| Live inventory |  |  | Yes |
+| Retry/DLQ |  |  | Yes |
+
+### Recorded execution examples
+
+These are historical run evidence, not guaranteed live totals:
+
+| Item | Recorded/latest evidence |
+|---|---:|
+| Stations | 2,474 |
+| Complete station-hour metrics | 1,749,869 |
+| Demand baselines | 544,642 |
+| Anomaly run eligible metrics | 544,642 |
+| Anomalies in a recorded run | 145,552 |
+| Recorded recommendation run | 50 |
+| Recommendation priority distribution | 5 high and 45 medium |
+
+Live checks may show a larger cumulative anomaly count because repeated anomaly runs insert more historical rows. Live recommendation count was 50 pending rows at verification.
+
+---
+
+## 14. Testing and Validation
+
+### Existing automated test
+
+[tests/test_recommendation.py](tests/test_recommendation.py) contains pure unit tests for:
+
+- Haversine distance from a point to itself.
+- High/medium/low priority bands.
+- Candidate classification for surplus and deficit stations.
+- Selection of a nearby source/target pair and suggested bike count.
+
+The following files currently contain no implemented test code:
+
+- [tests/test_agents.py](tests/test_agents.py)
+- [tests/test_database.py](tests/test_database.py)
+- [tests/test_kafka.py](tests/test_kafka.py)
+
+Run recommendation unit tests from the repository root:
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
+python -m unittest tests/test_recommendation.py
 ```
 
-If PowerShell blocks script execution, use an appropriate execution-policy setting for the current user or run the environment's Python executable directly:
+Or:
 
 ```powershell
-.\.venv\Scripts\python.exe --version
+python -m pytest tests/test_recommendation.py
 ```
 
-### Check Docker containers
+Do not claim complete integration coverage. The existing test does not start Kafka, execute PostgreSQL, invoke LangGraph, or run Spark preprocessing.
+
+### SQL validation
+
+```sql
+-- Core table counts
+SELECT
+    (SELECT COUNT(*) FROM stations) AS stations,
+    (SELECT COUNT(*) FROM station_hourly_metrics) AS metrics,
+    (SELECT COUNT(*) FROM station_anomalies) AS anomalies,
+    (SELECT COUNT(*) FROM recommendations) AS recommendations,
+    (SELECT COUNT(*) FROM agent_runs) AS agent_runs;
+
+-- Recent completed executions
+SELECT agent_name, status, records_processed, started_at, completed_at
+FROM agent_runs
+ORDER BY started_at DESC
+LIMIT 10;
+
+-- Demand coverage
+SELECT
+    COUNT(*) AS total,
+    COUNT(expected_pickups) AS pickup_baselines,
+    COUNT(expected_returns) AS return_baselines
+FROM station_hourly_metrics;
+
+-- Anomaly evidence
+SELECT anomaly_type, severity, COUNT(*)
+FROM station_anomalies
+GROUP BY anomaly_type, severity
+ORDER BY anomaly_type, severity;
+
+-- Recommendation evidence
+SELECT priority, status, COUNT(*), AVG(priority_score)
+FROM recommendations
+GROUP BY priority, status
+ORDER BY priority;
+```
+
+### Docker health
 
 ```powershell
-docker ps
+docker compose ps
+docker compose logs --tail=100 postgres kafka workflow-worker
+docker exec bikeflow-postgres pg_isready -U postgres -d bikeflow
 ```
 
-### Inspect the PostgreSQL container logs
+### Kafka event validation
 
 ```powershell
-docker logs bikeflow-postgres
+python -m kafka.read_events --timeout 30 --from-beginning
 ```
 
-### Connect to PostgreSQL using the project configuration
+Successful pipeline execution should show `agent.completed` events for each stage and `pipeline.completed`. Failures should show `pipeline.failed` and a corresponding failed `agent_runs` row where an agent stage failed.
 
-```powershell
-python -c "from database.connection import get_db_connection; c=get_db_connection(); q=c.cursor(); q.execute('SELECT version()'); print(q.fetchone()[0]); c.close()"
-```
+---
 
-### Inspect Git status and branches
+## 15. Architecture Decisions and Limitations
 
-```powershell
-git status
-git branch -vv
-git log --oneline --decorate --graph --all -15
-```
+### Decisions
 
-### Current development branch
+- PostgreSQL is used instead of MongoDB because the course design and the implemented schema need relational station, metric, anomaly, recommendation, and run relationships.
+- Spark performs repeatable historical preprocessing and Parquet conversion.
+- The Demand Agent is historical-only to avoid future-observation leakage.
+- Three deterministic agents provide modular responsibilities without requiring an LLM.
+- LangGraph provides explicit workflow state and node sequencing.
+- Kafka provides asynchronous pipeline requests and telemetry decoupling.
+- Docker provides reproducible infrastructure and service networking.
 
-Agent implementation is being developed on:
+### Limitations
+
+- The dataset is historical, not live.
+- No station inventory snapshot confirms currently available bikes.
+- Recommendation quantities are heuristic transfer suggestions.
+- Missing-hour records must be repeatably addressed during preprocessing or by an explicit backfill.
+- Anomaly thresholds are practical defaults requiring operational evaluation.
+- Repeated anomaly runs can create cumulative anomaly history.
+- There is no duplicate recommendation status workflow in a UI.
+- Kafka event delivery is best-effort; PostgreSQL remains authoritative.
+- The implementation does not claim exactly-once Kafka delivery or distributed transactions.
+- It has no Kafka retry/DLQ implementation.
+- API and dashboard components are not implemented.
+- Test coverage is limited to pure recommendation calculations.
+
+---
+
+## 16. Git and Branch Information
+
+The current branch is:
 
 ```text
 features/agent-implementation
 ```
 
-The database setup work is also available on the `features/database-setup` branch. Coordinate branch merges with the team before integrating changes.
+This branch contains Demand, Anomaly, Recommendation, LangGraph, Kafka, Docker, and database agent implementation work.
 
----
-
-## 9. Git and Data Safety
-
-Large raw, extracted, and processed datasets should not be committed to the repository. The real `.env` file must also remain untracked.
-
-Recommended `.gitignore` entries:
-
-```gitignore
-# Secrets and local environment
-.env
-.env.*
-!.env.example
-
-# Local datasets
-/data/raw/*
-/data/extracted/*
-/data/processed/*
-/data/samples/*
-
-# Preserve empty data directories, if required
-!/data/raw/.gitkeep
-!/data/extracted/.gitkeep
-!/data/processed/.gitkeep
-!/data/samples/.gitkeep
-
-# Python
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-```
-
-Before committing, inspect exactly what will be staged:
+### Common commands
 
 ```powershell
 git status
-git diff --stat
-git diff -- .gitignore README.md
+git branch --show-current
+git pull --ff-only
+git log --oneline --decorate --graph --all -15
 ```
 
-Do not stage `.env`, raw data, extracted CSV files, or processed Parquet datasets.
+Create a commit:
 
-**Database safety:** Do not run `docker compose down -v` or remove the PostgreSQL Docker volume as part of routine development. These operations can delete the database's persistent data. The timezone backup table should also be retained until the corrected data pipeline and forecasts have been fully validated.
+```powershell
+git add README.md
+git diff --cached
+git commit -m "Document BikeFlow agent implementation"
+git push origin features/agent-implementation
+```
 
----
-
-## 10. Current Progress Summary
-
-| Component | Status | Notes |
-|---|---|---|
-| Citi Bike data download and extraction | Completed | August 2026 data extracted into six CSV files |
-| Spark trip preprocessing | Initial implementation completed | Trips, events, stations, and hourly metrics generated |
-| PostgreSQL schema | Completed | Core six-table schema created |
-| Station and hourly metric loading | Completed initially | 2,474 stations and 1,195,771 metric rows loaded |
-| Database timestamp correction | Completed and verified | Existing metric timestamps converted to correct UTC instants; IDs preserved |
-| Demand Agent – initial version | Completed, superseded | Leave-one-out baseline included future observations |
-| Demand Agent – historical-only version | Completed and executed | Uses previous observations only; minimum three samples |
-| Missing station-hour analysis | Completed | 554,098 missing hours identified within station-specific ranges |
-| Insert missing zero-activity hours | Pending verification | SQL prepared; do not assume the rows have been inserted |
-| Recalculate demand after zero-hour insertion | Pending | Rerun Demand Agent after data completeness correction |
-| Anomaly Detection Agent | Pending | Implement after demand data is finalized |
-| Recommendation Agent | Pending | Implement after anomaly detection |
-| Coordinator / workflow orchestration | Pending | Agent orchestration not yet completed |
-| Kafka integration | Pending | Streaming/messaging integration not yet completed |
-| API | Pending | Not yet completed |
-| Dashboard | Pending | Not yet completed |
-| Automated tests | Pending / to be expanded | Add unit and integration coverage |
-
----
-
-## 11. Immediate Next Steps
-
-1. Insert the 554,098 missing station-hour rows with zero pickups, zero returns, and zero net flow, using each station's first-to-last-observed-hour range.
-2. Verify the final metric count against the expected 1,749,869 rows and check the zero-activity count.
-3. Rerun the historical-only Demand Agent against the completed hourly dataset.
-4. Review baseline coverage and sample expected-demand values, including generated zero-activity hours.
-5. Implement and test the Anomaly Detection Agent.
-6. Implement the Recommendation Agent and then connect the agents through the coordinator.
-7. Update the preprocessing pipeline so future full rebuilds generate the same complete station-hour dataset automatically.
-
----
-
-## 12. Important Current-State Notes
-
-- The PostgreSQL database has already had its timestamp values corrected. Do not apply another four-hour shift.
-- The current Demand Agent run was completed before zero-activity hours were added. Its reported 268,428 usable baselines must be recalculated after the hourly dataset is completed.
-- The missing-hour insertion is proposed but not confirmed as executed in the current project state documented here.
-- The current observed hourly metric dataset includes only station-hours with at least one event. This is a known data-completeness limitation.
-- The station-specific first-to-last-event range is an approximation of station availability. More accurate station opening/closing dates would improve the generated zero-hour coverage if such metadata becomes available.
-- Preserve the database volume and the timezone backup table until the corrected ingestion, loading, and forecasting pipeline has been validated end to end.
+Do not stage `.env`, raw data, extracted CSV files, processed Parquet data, virtual environments, or cache directories. Commit only source and documentation changes.
