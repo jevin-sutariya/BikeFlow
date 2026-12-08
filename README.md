@@ -323,11 +323,23 @@ SELECT * FROM station_hourly_metrics ORDER BY bucket_start LIMIT 10;
 \q                                      -- exit psql
 ```
 
-### 6.10 Stop containers safely
+### 6.10 Test agent-container database connectivity
+
+From the BikeFlow project root, run the database and agent Compose files together:
+
+```powershell
+docker compose -f .\docker-compose.db.yml -f .\docker-compose.agent.yml run --build --rm agent-db-check
+```
+
+Compose combines both files into one project, so the agent and PostgreSQL share a network. The agent connects to the PostgreSQL service at `postgres:5432` (not `localhost:5433`, which is for connections from the Windows host). The database health check makes Compose wait until PostgreSQL is accepting connections.
+
+The one-shot check prints the connected database/server and reads the row count from `public.stations`. A count of zero means the query succeeded but station data has not been loaded yet. The `--rm` option removes the check container when it exits; PostgreSQL remains running. The local default password is `12345678`; if you change it, set `POSTGRES_PASSWORD` consistently for the database and agent, noting that changing the Compose value does not update a role in an already-initialized database volume.
+
+### 6.11 Stop containers safely
 
 ```powershell
 docker compose -f docker-compose.spark.yml down
-docker compose -f docker-compose.db.yml down
+docker compose -f .\docker-compose.db.yml -f .\docker-compose.agent.yml down
 ```
 
 **Use:** Stops and removes the Compose containers and network. The named PostgreSQL volume is retained. Do **not** add `-v` unless you intentionally want to delete the persistent database volume and its data.

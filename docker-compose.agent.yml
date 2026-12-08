@@ -1,0 +1,15 @@
+services:
+  agent-db-check:
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: bikeflow
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-12345678}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "agents.db_connection_check"]

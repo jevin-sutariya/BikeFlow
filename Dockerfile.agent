@@ -1,0 +1,16 @@
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+COPY requirements-agent.txt .
+
+RUN pip install --no-cache-dir -r requirements-agent.txt
+
+COPY agents ./agents
+COPY coordinator ./coordinator
+COPY database ./database
+COPY kafka ./kafka
