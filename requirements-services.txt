@@ -7,3 +7,5 @@ pydantic-core==2.50.4
 starlette==1.10.0
 httpx==0.28.1
 prometheus-client==0.21.0
+PyJWT==2.11.0
+bcrypt==4.1.2

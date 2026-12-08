@@ -7,11 +7,11 @@ Provides:
 - Current user extraction
 """
 
-from typing import Optional
+from typing import Optional, Any
 from functools import lru_cache
 
 from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthCredentials
+from fastapi.security import HTTPBearer
 
 from database.connection import get_db_connection, DatabaseConnectionError
 from utils.jwt_utils import extract_user_from_token, TokenError
@@ -44,7 +44,7 @@ def get_db():
             conn.close()
 
 
-async def get_current_user(credentials: HTTPAuthCredentials = Depends(security)):
+async def get_current_user(credentials: Any = Depends(security)):
     """
     Verify JWT token and extract current user.
 
