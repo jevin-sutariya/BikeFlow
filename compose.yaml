@@ -1,14 +1,20 @@
-# All services managed here
+# Enhanced BikeFlow Docker Compose Configuration
+# Distributed Systems Design with Multiple Independent Services
 
 name: bikeflow
 
 services:
 
-  # PostgreSQL database
+  # ============================================================================
+  # SHARED INFRASTRUCTURE LAYER
+  # ============================================================================
+
+  # PostgreSQL Database - Authoritative data store
   postgres:
     image: postgres:16
     container_name: bikeflow-postgres
     restart: unless-stopped
+    hostname: postgres
 
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-bikeflow}
@@ -30,35 +36,21 @@ services:
       retries: 10
       start_period: 20s
 
-
-  # Spark data preprocessing
-  spark-preprocess:
-    profiles: ["preprocess"]
-
-    build:
-      context: .
-      dockerfile: Dockerfile
-
-    container_name: bikeflow-spark
-    working_dir: /app
-
-    volumes:
-      - .:/app
-
-    environment:
-      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
-      SPARK_LOCAL_IP: 127.0.0.1
-
-    command: ["python", "ingestion/preprocess.py"]
+    networks:
+      - bikeflow
 
 
+  # Apache Kafka - Asynchronous Message Broker
+  # Decouples request submission from agent processing
   kafka:
     image: apache/kafka:4.4.0
     container_name: bikeflow-kafka
     hostname: kafka
     restart: unless-stopped
+
     ports:
-      - "29092:29092"
+      - "29092:29092"  # External listener (for host clients)
+
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -74,6 +66,7 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_NUM_PARTITIONS: 3
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
     healthcheck:
       test:
         - CMD-SHELL
@@ -83,14 +76,97 @@ services:
       retries: 12
       start_period: 25s
 
-  workflow-worker:
+    networks:
+      - bikeflow
+
+
+  # ============================================================================
+  # DATA PROCESSING LAYER
+  # ============================================================================
+
+  # Spark Preprocessing Service
+  # Responsible for ETL: Extract, Transform, Load
+  # Runs as a batch job, not a continuous service
+  spark-preprocess:
+    profiles: ["preprocess"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bikeflow-spark-preprocess
+    working_dir: /app
+
+    environment:
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      SPARK_LOCAL_IP: 127.0.0.1
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+    volumes:
+      - .:/app
+
+    command: ["python", "-u", "ingestion/preprocess.py"]
+
+    networks:
+      - bikeflow
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+
+  # ============================================================================
+  # APPLICATION SERVICES LAYER
+  # ============================================================================
+
+  # Configuration Service (NEW)
+  # Centralized configuration management for all services
+  # Stateless HTTP service that can be scaled horizontally
+  config-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.config-service
+    container_name: bikeflow-config-service
+    restart: unless-stopped
+    working_dir: /app
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      PORT: 8000
+
+    ports:
+      - "8000:8000"
+
+    command: ["python", "-u", "-m", "services.config_service"]
+
+    networks:
+      - bikeflow
+
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -f
+        - http://localhost:8000/health
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+
+  # Agents Coordinator & Workers
+  # Orchestrates Demand → Anomaly → Recommendation pipeline
+  # Can be scaled horizontally (1-N workers)
+  agents-worker:
     build:
       context: .
       dockerfile: Dockerfile.agent
+    container_name: bikeflow-agents-worker
     restart: unless-stopped
     working_dir: /app
+
     env_file:
       - .env
+
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
@@ -98,14 +174,89 @@ services:
       KAFKA_REQUEST_TOPIC: bikeflow.pipeline.requests
       KAFKA_EVENT_TOPIC: bikeflow.agent.events
       KAFKA_COORDINATOR_GROUP: bikeflow-langgraph-coordinator
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OPERATING_MODE: ${OPERATING_MODE:-historical}
+      CONFIG_SERVICE_URL: http://config-service:8000
+
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      config-service:
+        condition: service_healthy
+
     command: ["python", "-u", "-m", "coordinator.worker"]
+
+    networks:
+      - bikeflow
+
+
+  # API Server (NEW)
+  # REST API for external clients (future dashboard, mobile app, etc.)
+  # Stateless service that can be scaled horizontally
+  api-server:
+    profiles: ["api"]
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: bikeflow-api-server
+    restart: unless-stopped
+    working_dir: /app
+
+    env_file:
+      - .env
+
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      API_PORT: 8080
+      CONFIG_SERVICE_URL: http://config-service:8000
+
+    ports:
+      - "8080:8080"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      config-service:
+        condition: service_healthy
+
+    command: ["python", "-u", "-m", "api.main"]
+
+    networks:
+      - bikeflow
+
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -f
+        - http://localhost:8080/health
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+
+# ============================================================================
+# VOLUMES
+# ============================================================================
 
 volumes:
   postgres_data:
     external: true
     name: bikeflow_postgres_data
+
+
+# ============================================================================
+# NETWORKS
+# ============================================================================
+
+networks:
+  bikeflow:
+    driver: bridge
+    name: bikeflow

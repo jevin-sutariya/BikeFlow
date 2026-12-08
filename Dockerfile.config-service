@@ -1,0 +1,31 @@
+# Dockerfile for BikeFlow Configuration Service
+# Provides centralized configuration management via HTTP API
+
+FROM python:3.11-slim-bookworm
+
+WORKDIR /app
+
+# Install dependencies
+RUN apt-get update && apt-get install -y \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy only the files needed for config service
+COPY config/ ./config/
+COPY utils/ ./utils/
+COPY services/ ./services/
+COPY requirements-services.txt .
+
+# Install Python dependencies
+RUN pip install --no-cache-dir -r requirements-services.txt
+
+# Create non-root user for security
+RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
+USER appuser
+
+# Health check
+HEALTHCHECK --interval=10s --timeout=5s --retries=5 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+# Default command
+CMD ["python", "-u", "-m", "services.config_service"]

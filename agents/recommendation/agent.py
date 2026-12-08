@@ -15,6 +15,8 @@ import math
 from typing import Any
 
 from psycopg2.extras import Json
+from agents.recommendation.priority import StationPriorityCalculator
+from agents.recommendation.feasibility import FeasibilityChecker
 
 
 class RecommendationAgent:
@@ -322,17 +324,21 @@ class RecommendationAgent:
                 if suggested_bikes < self.min_bikes_to_move:
                     continue
 
-                pressure_component = min(transferable / 10.0, 1.0)
-                severity_component = (
+                demand_component = min(transferable / 10.0, 1.0)
+                anomaly_component = (
                     source["severity_weight"] + target["severity_weight"]
                 ) / 8.0
-                proximity_component = max(
+                shortage_component = max(
                     0.0, 1.0 - distance_km / self.max_distance_km
                 )
+                overflow_component = min(
+                    abs(source["flow_deviation"]) / 15.0, 1.0
+                )
                 score = round(
-                    35 * pressure_component
-                    + 40 * severity_component
-                    + 25 * proximity_component,
+                    25 * demand_component
+                    + 40 * anomaly_component
+                    + 20 * shortage_component
+                    + 15 * overflow_component,
                     2,
                 )
 
@@ -451,9 +457,10 @@ class RecommendationAgent:
                     },
                     "distance_km": pair["distance_km"],
                     "scoring": {
-                        "pressure_weight": 0.35,
-                        "severity_weight": 0.40,
-                        "proximity_weight": 0.25,
+                        "demand_weight": 0.25,
+                        "anomaly_weight": 0.40,
+                        "shortage_weight": 0.20,
+                        "overflow_weight": 0.15,
                         "priority_score": pair["priority_score"],
                     },
                 }
