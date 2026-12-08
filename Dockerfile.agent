@@ -9,9 +9,11 @@ COPY requirements-agent.txt .
 RUN pip install --no-cache-dir -r requirements-agent.txt
 
 COPY agents ./agents
-COPY database ./database
+COPY config ./config
 COPY coordinator ./coordinator
+COPY database ./database
 COPY kafka ./kafka
+COPY utils ./utils
 COPY tests ./tests
 
 CMD ["python", "-u", "-m", "coordinator.worker"]

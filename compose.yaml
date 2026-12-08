@@ -118,41 +118,6 @@ services:
   # APPLICATION SERVICES LAYER
   # ============================================================================
 
-  # Configuration Service (NEW)
-  # Centralized configuration management for all services
-  # Stateless HTTP service that can be scaled horizontally
-  config-service:
-    build:
-      context: .
-      dockerfile: Dockerfile.config-service
-    container_name: bikeflow-config-service
-    restart: unless-stopped
-    working_dir: /app
-    environment:
-      APP_ENV: ${APP_ENV:-development}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      PORT: 8000
-
-    ports:
-      - "8000:8000"
-
-    command: ["python", "-u", "-m", "services.config_service"]
-
-    networks:
-      - bikeflow
-
-    healthcheck:
-      test:
-        - CMD
-        - curl
-        - -f
-        - http://localhost:8000/health
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
-
-
   # Agents Coordinator & Workers
   # Orchestrates Demand → Anomaly → Recommendation pipeline
   # Can be scaled horizontally (1-N workers)
@@ -177,14 +142,11 @@ services:
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OPERATING_MODE: ${OPERATING_MODE:-historical}
-      CONFIG_SERVICE_URL: http://config-service:8000
 
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
-        condition: service_healthy
-      config-service:
         condition: service_healthy
 
     command: ["python", "-u", "-m", "coordinator.worker"]
@@ -214,15 +176,12 @@ services:
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       API_PORT: 8080
-      CONFIG_SERVICE_URL: http://config-service:8000
 
     ports:
       - "8080:8080"
 
     depends_on:
       postgres:
-        condition: service_healthy
-      config-service:
         condition: service_healthy
 
     command: ["python", "-u", "-m", "api.main"]
