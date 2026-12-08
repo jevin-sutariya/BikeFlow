@@ -1,0 +1,7 @@
+streamlit==1.67.0
+requests==2.34.2
+python-dotenv==1.2.4
+folium==0.14.0
+streamlit-folium==0.11.0
+pydantic==2.14.3
+pandas==2.1.4
