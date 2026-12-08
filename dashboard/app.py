@@ -7,7 +7,7 @@ Role-based interface for bike-sharing operations:
 """
 
 import streamlit as st
-from dashboard.auth import initialize_session, is_authenticated, get_current_user, login, logout, get_user_role
+from dashboard.auth import initialize_session, is_authenticated, get_current_user as get_auth_user, login, logout, get_user_role
 
 # ============================================================================
 # Page Configuration
@@ -90,7 +90,7 @@ if not is_authenticated():
 
 else:
     # Main Application
-    user = get_current_user()
+    user = get_auth_user()
     user_role = get_user_role()
 
     # Sidebar with logout

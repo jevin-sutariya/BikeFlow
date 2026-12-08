@@ -4,7 +4,7 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime
 from dashboard.api_client import get_api_client
-from dashboard.auth import get_current_user
+from dashboard.auth import get_current_user as get_auth_user
 from dashboard.components import (
     render_metric_card,
     render_status_badge,
@@ -15,7 +15,7 @@ from dashboard.components import (
 
 def render():
     """Render driver dashboard."""
-    user = get_current_user()
+    user = get_auth_user()
     client = get_api_client()
 
     st.title("🚗 Driver Dashboard")
