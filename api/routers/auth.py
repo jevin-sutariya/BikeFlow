@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, status, Depends
 from datetime import datetime
 
 from database.connection import get_db_connection, DatabaseConnectionError
+from api.dependencies import get_current_user 
 from utils.jwt_utils import create_token, TokenError
 from utils.password_utils import verify_password, PasswordError
 from utils import get_logger
