@@ -34,6 +34,8 @@ class DriverStop(BaseModel):
     sequence: int = Field(..., description="Stop sequence")
     station_id: str = Field(..., description="Station ID")
     station_name: str = Field(..., description="Station name")
+    latitude: Optional[float] = Field(None, description="Station latitude")
+    longitude: Optional[float] = Field(None, description="Station longitude")
     stop_type: str = Field(..., description="pickup or dropoff")
     planned_bikes: int = Field(..., description="Planned bikes")
     actual_bikes: Optional[int] = Field(..., description="Actual bikes")
@@ -137,7 +139,8 @@ def get_driver_routes(user: dict = Depends(require_role("driver"))):
             cursor.execute(
                 """
                 SELECT rs.stop_id, rs.sequence, rs.station_id, s.station_name,
-                       rs.stop_type, rs.planned_bikes, rs.actual_bikes, rs.status
+                       s.latitude, s.longitude, rs.stop_type, rs.planned_bikes,
+                       rs.actual_bikes, rs.status
                 FROM route_stops rs
                 JOIN stations s ON rs.station_id = s.station_id
                 WHERE rs.route_id = %s
@@ -152,10 +155,12 @@ def get_driver_routes(user: dict = Depends(require_role("driver"))):
                     sequence=s[1],
                     station_id=s[2],
                     station_name=s[3],
-                    stop_type=s[4],
-                    planned_bikes=s[5],
-                    actual_bikes=s[6],
-                    status=s[7],
+                    latitude=s[4],
+                    longitude=s[5],
+                    stop_type=s[6],
+                    planned_bikes=s[7],
+                    actual_bikes=s[8],
+                    status=s[9],
                 )
                 for s in cursor.fetchall()
             ]
@@ -225,7 +230,8 @@ def get_driver_route(route_id: int, user: dict = Depends(require_role("driver"))
         cursor.execute(
             """
             SELECT rs.stop_id, rs.sequence, rs.station_id, s.station_name,
-                   rs.stop_type, rs.planned_bikes, rs.actual_bikes, rs.status
+                   s.latitude, s.longitude, rs.stop_type, rs.planned_bikes,
+                   rs.actual_bikes, rs.status
             FROM route_stops rs
             JOIN stations s ON rs.station_id = s.station_id
             WHERE rs.route_id = %s
@@ -240,10 +246,12 @@ def get_driver_route(route_id: int, user: dict = Depends(require_role("driver"))
                 sequence=s[1],
                 station_id=s[2],
                 station_name=s[3],
-                stop_type=s[4],
-                planned_bikes=s[5],
-                actual_bikes=s[6],
-                status=s[7],
+                latitude=s[4],
+                longitude=s[5],
+                stop_type=s[6],
+                planned_bikes=s[7],
+                actual_bikes=s[8],
+                status=s[9],
             )
             for s in cursor.fetchall()
         ]

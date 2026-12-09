@@ -16,6 +16,8 @@ from typing import List, Optional, Dict, Any
 
 from database.connection import get_db_connection, DatabaseConnectionError
 from api.dependencies import get_current_user, require_role
+from api.route_planner import plan_recommendation_route
+from psycopg2.extras import Json
 from utils import get_logger
 
 logger = get_logger(__name__)
@@ -33,6 +35,9 @@ class RouteStop(BaseModel):
     stop_id: int = Field(..., description="Stop ID")
     sequence: int = Field(..., description="Stop sequence number")
     station_id: str = Field(..., description="Station ID")
+    station_name: Optional[str] = Field(None, description="Station name")
+    latitude: Optional[float] = Field(None, description="Station latitude")
+    longitude: Optional[float] = Field(None, description="Station longitude")
     stop_type: str = Field(..., description="pickup or dropoff")
     planned_bikes: int = Field(..., description="Bikes to transfer")
     actual_bikes: Optional[int] = Field(..., description="Actual bikes transferred")
@@ -86,19 +91,28 @@ class RouteDetail(RouteList):
     stops: List[RouteStop] = Field(..., description="Route stops")
     started_at: Optional[datetime] = Field(..., description="Start timestamp")
     completed_at: Optional[datetime] = Field(..., description="Completion timestamp")
+    starting_station_id: Optional[str] = None
+    starting_station_name: Optional[str] = None
+    starting_latitude: Optional[float] = None
+    starting_longitude: Optional[float] = None
+    routing_method: Optional[str] = None
 
 
 class CreateRouteRequest(BaseModel):
     """Create route from recommendations."""
 
-    recommendation_ids: List[int] = Field(..., description="Recommendation IDs to include")
+    recommendation_ids: List[int] = Field(
+        ..., min_length=1, max_length=100, description="Recommendation IDs to include"
+    )
     truck_id: str = Field(..., description="Truck to assign")
+    starting_station_id: str = Field(..., min_length=1, max_length=100)
 
     class Config:
         json_schema_extra = {
             "example": {
                 "recommendation_ids": [1, 2, 3],
                 "truck_id": "TRUCK-001",
+                "starting_station_id": "72",
             }
         }
 
@@ -185,6 +199,78 @@ def list_routes(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to list routes")
 
 
+@router.get("/resources", status_code=200)
+def get_route_resources(
+    user: dict = Depends(require_role("admin", "manager")),
+):
+    """Return real active trucks and unassigned accepted recommendations."""
+    conn = None
+    try:
+        conn = get_db_connection(read_only=True)
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT truck_id, truck_name, capacity
+                FROM trucks
+                WHERE is_active IS TRUE
+                ORDER BY truck_id
+                """
+            )
+            trucks = [
+                {"truck_id": row[0], "truck_name": row[1], "capacity": row[2]}
+                for row in cursor.fetchall()
+            ]
+            cursor.execute(
+                """
+                SELECT r.recommendation_id, r.source_station_id,
+                       source.station_name, source.latitude, source.longitude,
+                       r.target_station_id, target.station_name,
+                       target.latitude, target.longitude,
+                       r.suggested_bike_count, r.priority, r.priority_score,
+                       r.explanation, r.created_at
+                FROM recommendations r
+                LEFT JOIN stations source ON source.station_id = r.source_station_id
+                LEFT JOIN stations target ON target.station_id = r.target_station_id
+                WHERE r.status = 'accepted' AND r.assigned_route_id IS NULL
+                ORDER BY r.priority_score DESC NULLS LAST, r.created_at DESC
+                """
+            )
+            recommendations = [
+                {
+                    "recommendation_id": row[0],
+                    "source_station_id": row[1],
+                    "source_station_name": row[2],
+                    "source_latitude": row[3],
+                    "source_longitude": row[4],
+                    "target_station_id": row[5],
+                    "target_station_name": row[6],
+                    "target_latitude": row[7],
+                    "target_longitude": row[8],
+                    "suggested_bike_count": row[9],
+                    "priority": row[10],
+                    "priority_score": row[11],
+                    "explanation": row[12],
+                    "created_at": row[13],
+                }
+                for row in cursor.fetchall()
+            ]
+        return {
+            "trucks": trucks,
+            "recommendations": recommendations,
+            "max_route_distance_km": 50.0,
+            "distance_method": "Haversine straight-line distance",
+        }
+    except DatabaseConnectionError as exc:
+        logger.error("Route resources unavailable: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Route resources unavailable",
+        ) from exc
+    finally:
+        if conn:
+            conn.close()
+
+
 @router.get("/{route_id}", response_model=RouteDetail, status_code=200)
 def get_route(
     route_id: int,
@@ -219,28 +305,45 @@ def get_route(
         # Get stops
         cursor.execute(
             """
-            SELECT stop_id, sequence, station_id, stop_type, planned_bikes,
-                   actual_bikes, status
-            FROM route_stops
-            WHERE route_id = %s
-            ORDER BY sequence
+            SELECT rs.stop_id, rs.sequence, rs.station_id, s.station_name,
+                   s.latitude, s.longitude, rs.stop_type, rs.planned_bikes,
+                   rs.actual_bikes, rs.status
+            FROM route_stops rs
+            LEFT JOIN stations s ON s.station_id = rs.station_id
+            WHERE rs.route_id = %s
+            ORDER BY rs.sequence
             """,
             (route_id,),
         )
 
         stops_result = cursor.fetchall()
+        cursor.execute(
+            """
+            SELECT details
+            FROM route_execution_logs
+            WHERE route_id = %s AND event_type = 'route_generated'
+            ORDER BY event_timestamp DESC
+            LIMIT 1
+            """,
+            (route_id,),
+        )
+        generation_result = cursor.fetchone()
         cursor.close()
         conn.close()
+        generation_details = generation_result[0] if generation_result else {}
 
         stops = [
             RouteStop(
                 stop_id=s[0],
                 sequence=s[1],
                 station_id=s[2],
-                stop_type=s[3],
-                planned_bikes=s[4],
-                actual_bikes=s[5],
-                status=s[6],
+                station_name=s[3],
+                latitude=s[4],
+                longitude=s[5],
+                stop_type=s[6],
+                planned_bikes=s[7],
+                actual_bikes=s[8],
+                status=s[9],
             )
             for s in stops_result
         ]
@@ -257,6 +360,11 @@ def get_route(
             created_at=route_result[8],
             started_at=route_result[9],
             completed_at=route_result[10],
+            starting_station_id=generation_details.get("starting_station_id"),
+            starting_station_name=generation_details.get("starting_station_name"),
+            starting_latitude=generation_details.get("starting_latitude"),
+            starting_longitude=generation_details.get("starting_longitude"),
+            routing_method=generation_details.get("routing_method"),
             stops=stops,
         )
 
@@ -275,107 +383,191 @@ def create_route(
     request: CreateRouteRequest,
     user: dict = Depends(require_role("admin", "manager")),
 ):
-    """
-    Create a new route from approved recommendations.
-
-    **Authorization:** Admin, Manager
-
-    **Notes:**
-    - Only approved recommendations can be included
-    - Route starts as 'pending' until assigned and started
-    - Distance and time are estimates
-    """
+    """Plan a feasible nearest-next route from accepted recommendations."""
+    conn = None
+    cursor = None
     try:
         conn = get_db_connection(read_only=False)
         cursor = conn.cursor()
-
-        # Validate truck exists
-        cursor.execute("SELECT truck_id FROM trucks WHERE truck_id = %s", (request.truck_id,))
-        if not cursor.fetchone():
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Truck {request.truck_id} not found")
-
-        # Get recommendations
-        placeholders = ",".join(["%s"] * len(request.recommendation_ids))
-        cursor.execute(
-            f"""
-            SELECT recommendation_id, source_station_id, target_station_id,
-                   suggested_bike_count
-            FROM recommendations
-            WHERE recommendation_id IN ({placeholders}) AND status = 'accepted'
-            """,
-            request.recommendation_ids,
-        )
-
-        recommendations = cursor.fetchall()
-
-        if len(recommendations) != len(request.recommendation_ids):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Some recommendations not found or not approved",
-            )
-
-        # Create route
-        total_bikes = sum(r[3] for r in recommendations)
-
         cursor.execute(
             """
-            INSERT INTO truck_routes (truck_id, status, total_bikes_to_deliver, total_distance_km)
-            VALUES (%s, 'pending', %s, 0)
-            RETURNING route_id
+            SELECT truck_id, capacity
+            FROM trucks
+            WHERE truck_id = %s AND is_active IS TRUE
             """,
-            (request.truck_id, total_bikes),
+            (request.truck_id,),
         )
-
-        route_id = cursor.fetchone()[0]
-
-        # Create stops from recommendations
-        for idx, rec in enumerate(recommendations, 1):
-            # Pickup stop
+        truck = cursor.fetchone()
+        if not truck:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Truck {request.truck_id} not found")
+        truck_id, truck_capacity = truck
+        cursor.execute(
+            f"""
+            SELECT station_id, station_name, latitude, longitude
+            FROM stations
+            WHERE station_id = %s
+            """,
+            (request.starting_station_id,),
+        )
+        start = cursor.fetchone()
+        if not start:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Starting station {request.starting_station_id} not found",
+            )
+        if start[2] is None or start[3] is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Starting station does not have coordinates",
+            )
+        cursor.execute(
+            """
+            SELECT r.recommendation_id, r.source_station_id, source.station_name,
+                   source.latitude, source.longitude, r.target_station_id,
+                   target.station_name, target.latitude, target.longitude,
+                   r.suggested_bike_count, r.priority, r.priority_score
+            FROM recommendations r
+            LEFT JOIN stations source ON source.station_id = r.source_station_id
+            LEFT JOIN stations target ON target.station_id = r.target_station_id
+            WHERE r.recommendation_id = ANY(%s)
+              AND r.status = 'accepted'
+              AND r.assigned_route_id IS NULL
+            ORDER BY r.recommendation_id
+            """,
+            (request.recommendation_ids,),
+        )
+        recommendation_rows = cursor.fetchall()
+        if len(recommendation_rows) != len(set(request.recommendation_ids)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Every recommendation must be accepted, unassigned, and valid",
+            )
+        recommendations = [
+            {
+                "recommendation_id": row[0],
+                "source_station_id": row[1],
+                "source_station_name": row[2],
+                "source_latitude": row[3],
+                "source_longitude": row[4],
+                "target_station_id": row[5],
+                "target_station_name": row[6],
+                "target_latitude": row[7],
+                "target_longitude": row[8],
+                "suggested_bike_count": row[9],
+                "priority": row[10],
+                "priority_score": row[11],
+            }
+            for row in recommendation_rows
+        ]
+        start_station = {
+            "station_id": start[0],
+            "station_name": start[1],
+            "latitude": start[2],
+            "longitude": start[3],
+        }
+        try:
+            plan = plan_recommendation_route(
+                recommendations,
+                start_station,
+                truck_capacity=truck_capacity,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        cursor.execute(
+            """
+            INSERT INTO truck_routes (
+                truck_id, status, total_distance_km, estimated_time_minutes,
+                total_bikes_to_deliver, total_bikes_to_collect
+            )
+            VALUES (%s, 'pending', %s, %s, %s, %s)
+            RETURNING route_id, created_at
+            """,
+            (
+                truck_id,
+                plan["total_distance_km"],
+                plan["estimated_time_minutes"],
+                plan["total_bikes"],
+                plan["total_bikes"],
+            ),
+        )
+        route_id, created_at = cursor.fetchone()
+        for sequence, stop in enumerate(plan["stops"], 1):
             cursor.execute(
                 """
-                INSERT INTO route_stops (route_id, sequence, station_id, stop_type, planned_bikes, status)
-                VALUES (%s, %s, %s, 'pickup', %s, 'pending')
+                INSERT INTO route_stops (
+                    route_id, sequence, station_id, stop_type, planned_bikes, status
+                )
+                VALUES (%s, %s, %s, %s, %s, 'pending')
                 """,
-                (route_id, idx * 2 - 1, rec[1], rec[3]),
+                (
+                    route_id,
+                    sequence,
+                    stop["station_id"],
+                    stop["stop_type"],
+                    stop["planned_bikes"],
+                ),
             )
-
-            # Dropoff stop
-            cursor.execute(
-                """
-                INSERT INTO route_stops (route_id, sequence, station_id, stop_type, planned_bikes, status)
-                VALUES (%s, %s, %s, 'dropoff', %s, 'pending')
-                """,
-                (route_id, idx * 2, rec[2], rec[3]),
+        cursor.execute(
+            """
+            UPDATE recommendations
+            SET assigned_route_id = %s
+            WHERE recommendation_id = ANY(%s)
+              AND status = 'accepted'
+              AND assigned_route_id IS NULL
+            """,
+            (route_id, request.recommendation_ids),
+        )
+        if cursor.rowcount != len(set(request.recommendation_ids)):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A recommendation was assigned while this route was being created",
             )
-
-            # Link recommendation to route
-            cursor.execute(
-                """
-                UPDATE recommendations
-                SET assigned_route_id = %s
-                WHERE recommendation_id = %s
-                """,
-                (route_id, rec[0]),
-            )
-
+        cursor.execute(
+            """
+            INSERT INTO route_execution_logs (route_id, event_type, details)
+            VALUES (%s, 'route_generated', %s)
+            """,
+            (
+                route_id,
+                Json(
+                    {
+                        "starting_station_id": start_station["station_id"],
+                        "starting_station_name": start_station["station_name"],
+                        "starting_latitude": start_station["latitude"],
+                        "starting_longitude": start_station["longitude"],
+                        "routing_method": plan["algorithm"],
+                        "distance_scope": plan["distance_scope"],
+                        "truck_capacity": truck_capacity,
+                        "recommendation_ids": request.recommendation_ids,
+                        "max_route_distance_km": 50.0,
+                    }
+                ),
+            ),
+        )
         conn.commit()
-        cursor.close()
-        conn.close()
-
-        logger.info(f"✓ Route {route_id} created by user {user['user_id']} with {len(recommendations)} recommendations")
-
+        logger.info(
+            "Route %s generated by user %s from %s accepted recommendations",
+            route_id,
+            user["user_id"],
+            len(recommendations),
+        )
         return RouteList(
             route_id=route_id,
-            truck_id=request.truck_id,
+            truck_id=truck_id,
             driver_id=None,
             status="pending",
-            total_distance_km=0.0,
-            estimated_time_minutes=0,
-            total_bikes_to_deliver=total_bikes,
-            created_at=datetime.utcnow(),
+            total_distance_km=plan["total_distance_km"],
+            estimated_time_minutes=plan["estimated_time_minutes"],
+            total_bikes_to_deliver=plan["total_bikes"],
+            created_at=created_at,
         )
 
     except HTTPException:
+        if conn:
+            conn.rollback()
         raise
     except DatabaseConnectionError as e:
         logger.error(f"Database error: {e}")
@@ -383,6 +575,11 @@ def create_route(
     except Exception as e:
         logger.error(f"Error creating route: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to create route")
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
 
 
 @router.post("/{route_id}/assign", status_code=200)

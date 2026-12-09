@@ -6,6 +6,8 @@ pydantic==2.14.3
 pydantic-core==2.50.4
 starlette==1.10.0
 httpx==0.28.1
+requests==2.34.2
 prometheus-client==0.21.0
 PyJWT==2.11.0
 bcrypt==4.1.2
+confluent-kafka>=2.12,<3

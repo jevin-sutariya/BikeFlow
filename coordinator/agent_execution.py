@@ -93,19 +93,23 @@ def execute_tracked_agent(
 
 def execute_demand_agent() -> dict[str, Any]:
     from agents.demand.agent import DemandAnalysisAgent
+    from config import get_config
 
     return execute_tracked_agent(
         "demand",
-        lambda conn, _run_id: DemandAnalysisAgent().run(conn),
+        lambda conn, _run_id: DemandAnalysisAgent(get_config().demand).run(conn),
     )
 
 
 def execute_anomaly_agent() -> dict[str, Any]:
     from agents.anomaly.agent import AnomalyDetectionAgent
+    from config import get_config
 
     return execute_tracked_agent(
         "anomaly",
-        lambda conn, run_id: AnomalyDetectionAgent().run(conn, run_id),
+        lambda conn, run_id: AnomalyDetectionAgent(get_config().anomaly).run(
+            conn, run_id
+        ),
     )
 
 

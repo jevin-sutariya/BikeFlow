@@ -151,6 +151,31 @@ CREATE INDEX IF NOT EXISTS idx_execution_logs_event_type ON route_execution_logs
 CREATE INDEX IF NOT EXISTS idx_execution_logs_timestamp ON route_execution_logs(event_timestamp DESC);
 
 
+-- 7a. AGENT EXECUTIONS (Dashboard-requested asynchronous work)
+CREATE TABLE IF NOT EXISTS agent_executions (
+    execution_id UUID PRIMARY KEY,
+    execution_type TEXT NOT NULL
+        CHECK (execution_type IN ('demand', 'anomaly', 'recommendation', 'workflow')),
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+    requested_by BIGINT REFERENCES users(user_id),
+    retry_of UUID REFERENCES agent_executions(execution_id),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    result_summary JSONB,
+    error_message TEXT,
+    queued_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_executions_queued_at
+ON agent_executions(queued_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_executions_one_active_type
+ON agent_executions(execution_type)
+WHERE status IN ('queued', 'running');
+
+
 -- =========================================================
 -- 8. REALTIME METRICS (Live Station Status Snapshots)
 -- =========================================================

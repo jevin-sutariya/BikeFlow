@@ -1,5 +1,7 @@
 """Reusable Streamlit dashboard components."""
 
+import html
+
 import streamlit as st
 import folium
 from streamlit_folium import st_folium
@@ -91,36 +93,50 @@ def render_station_map(
         # Add stations
         for station in stations:
             station_id = station.get("station_id", "")
-            station_name = station.get("station_name", "Unknown")
-            lat = station.get("latitude", center_lat)
-            lon = station.get("longitude", center_lon)
+            station_name = station.get("station_name") or "Station name unavailable"
+            lat = station.get("latitude")
+            lon = station.get("longitude")
+            if lat is None or lon is None:
+                continue
 
-            # Determine color based on availability
-            available_bikes = station.get("available_bikes", 0)
-            total_docks = station.get("total_docks", 1)
-            occupancy = (available_bikes / total_docks * 100) if total_docks > 0 else 0
-
-            if occupancy < 20:
-                color = "red"  # Shortage
-            elif occupancy > 80:
-                color = "orange"  # Overflow
+            occupancy = station.get("occupancy_percent")
+            if station.get("last_updated") is None:
+                color = "gray"
+            elif station.get("is_operational") is False:
+                color = "red"
+            elif occupancy is not None and occupancy < 20:
+                color = "orange"
+            elif occupancy is not None and occupancy > 80:
+                color = "darkred"
             elif station_id == highlight_station_id:
-                color = "blue"  # Highlighted
+                color = "blue"
             else:
-                color = "green"  # Healthy
+                color = "green"
 
-            # Create popup
+            escape = lambda value: html.escape(str(value))
+            display = lambda value, suffix="": (
+                "N/A" if value is None else f"{escape(value)}{suffix}"
+            )
+            updated = station.get("last_updated")
             popup_text = f"""
-            <b>{station_name}</b><br>
-            ID: {station_id}<br>
-            Available: {available_bikes} bikes<br>
-            Docks: {total_docks - available_bikes} free
+            <b>{escape(station_name)}</b><br>
+            GBFS ID: {escape(station_id)}<br>
+            Historical ID: {display(station.get("historical_station_id"))}<br>
+            Coordinates: {lat:.5f}, {lon:.5f}<br>
+            Capacity: {display(station.get("capacity"))}<br>
+            Bikes: {display(station.get("available_bikes"))}<br>
+            Docks: {display(station.get("available_docks"))}<br>
+            Occupancy: {display(occupancy, "%")}<br>
+            Status: {escape(station.get("status", "No live data"))}<br>
+            Updated: {display(updated)}<br>
+            Source: {escape(station.get("data_source", "Unknown"))}
             """
 
             folium.CircleMarker(
                 location=[lat, lon],
                 radius=8,
                 popup=folium.Popup(popup_text, max_width=250),
+                tooltip=f"{escape(station_name)} ({escape(station_id)})",
                 color=color,
                 fill=True,
                 fillColor=color,
@@ -155,16 +171,26 @@ def render_route_map(
 
         for stop in stops:
             sequence = stop.get("sequence", 0)
-            station_name = stop.get("station_name", "Unknown")
-            lat = stop.get("latitude", center_lat)
-            lon = stop.get("longitude", center_lon)
+            station_name = html.escape(
+                str(stop.get("station_name") or "Station name unavailable")
+            )
+            lat = stop.get("latitude")
+            lon = stop.get("longitude")
             stop_type = stop.get("stop_type", "")
             status = stop.get("status", "pending")
 
+            if lat is None or lon is None:
+                continue
             coordinates.append([lat, lon])
 
             # Color by stop type
-            color = "green" if stop_type == "dropoff" else "red"
+            color = (
+                "blue"
+                if stop_type == "start"
+                else "green"
+                if stop_type == "dropoff"
+                else "red"
+            )
 
             # Marker icon
             icon = folium.Icon(color=color, icon="info-sign", prefix="glyphicon")

@@ -51,7 +51,9 @@ class TestHistoricalMeanForecaster(unittest.TestCase):
         can_forecast, reason = self.forecaster.can_forecast(2, self.context)
         self.assertFalse(can_forecast)
         self.assertIsNotNone(reason)
-        self.assertIn("min", reason.lower())
+        self.assertIn("3", reason)
+        self.assertIn("2", reason)
+        self.assertIn("samples", reason.lower())
 
     def test_forecast_with_exact_minimum(self):
         """Test forecast with exactly minimum samples."""
@@ -173,15 +175,15 @@ class TestEWMAForecaster(unittest.TestCase):
         self.assertTrue(can_forecast)
 
     def test_ewma_uses_recent_value(self):
-        """Test that EWMA forecast is based on recent observation."""
+        """Test that EWMA smooths observations in chronological order."""
         pickups = [5.0, 10.0, 15.0]
         returns = [1.0, 2.0, 3.0]
 
         result = self.forecaster.forecast(pickups, returns, self.context)
 
-        # Simple EWMA uses most recent
-        self.assertAlmostEqual(result.expected_pickups, 15.0)
-        self.assertAlmostEqual(result.expected_returns, 3.0)
+        # Starting from the first value, apply alpha=0.2 to each later value.
+        self.assertAlmostEqual(result.expected_pickups, 7.8)
+        self.assertAlmostEqual(result.expected_returns, 1.56)
 
     def test_confidence_interval_based_on_alpha(self):
         """Test that confidence intervals use alpha parameter."""

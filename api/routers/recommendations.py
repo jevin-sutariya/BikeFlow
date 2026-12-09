@@ -30,8 +30,11 @@ class RecommendationList(BaseModel):
 
     recommendation_id: int = Field(..., description="Recommendation ID")
     source_station_id: str = Field(..., description="Source station (source of bikes)")
+    source_station_name: Optional[str] = Field(None, description="Resolved source station name")
     target_station_id: str = Field(..., description="Target station (receiver of bikes)")
+    target_station_name: Optional[str] = Field(None, description="Resolved target station name")
     suggested_bike_count: int = Field(..., description="Bikes to transfer")
+    explanation: Optional[str] = Field(None, description="Reason for recommendation")
     priority: str = Field(..., description="Priority: low, medium, high, critical")
     priority_score: float = Field(..., description="Priority score (0.0-1.0)")
     status: str = Field(..., description="Status: pending, accepted, rejected, completed")
@@ -127,11 +130,14 @@ def list_recommendations(
 
         cursor.execute(
             f"""
-            SELECT recommendation_id, source_station_id, target_station_id,
-                   suggested_bike_count, priority, priority_score, status, created_at
-            FROM recommendations
+            SELECT r.recommendation_id, r.source_station_id, source.station_name,
+                   r.target_station_id, target.station_name, r.suggested_bike_count,
+                   r.explanation, r.priority, r.priority_score, r.status, r.created_at
+            FROM recommendations r
+            LEFT JOIN stations source ON source.station_id = r.source_station_id
+            LEFT JOIN stations target ON target.station_id = r.target_station_id
             WHERE {where_sql}
-            ORDER BY priority_score DESC, created_at DESC
+            ORDER BY r.priority_score DESC, r.created_at DESC
             LIMIT %s OFFSET %s
             """,
             params + [limit, offset],
@@ -145,12 +151,15 @@ def list_recommendations(
             RecommendationList(
                 recommendation_id=r[0],
                 source_station_id=r[1],
-                target_station_id=r[2],
-                suggested_bike_count=r[3],
-                priority=r[4],
-                priority_score=r[5],
-                status=r[6],
-                created_at=r[7],
+                source_station_name=r[2],
+                target_station_id=r[3],
+                target_station_name=r[4],
+                suggested_bike_count=r[5],
+                explanation=r[6],
+                priority=r[7],
+                priority_score=r[8],
+                status=r[9],
+                created_at=r[10],
             )
             for r in recommendations
         ]
@@ -181,12 +190,16 @@ def get_recommendation(
 
         cursor.execute(
             """
-            SELECT recommendation_id, source_station_id, target_station_id,
-                   suggested_bike_count, priority, priority_score, status, created_at,
-                   explanation, evidence, approved_by, approved_at, rejected_by,
-                   rejected_at, rejection_reason, assigned_route_id
-            FROM recommendations
-            WHERE recommendation_id = %s
+            SELECT r.recommendation_id, r.source_station_id, source.station_name,
+                   r.target_station_id, target.station_name, r.suggested_bike_count,
+                   r.explanation, r.priority, r.priority_score, r.status, r.created_at,
+                   r.evidence, r.approved_by, r.approved_at,
+                   r.rejected_by, r.rejected_at, r.rejection_reason,
+                   r.assigned_route_id
+            FROM recommendations r
+            LEFT JOIN stations source ON source.station_id = r.source_station_id
+            LEFT JOIN stations target ON target.station_id = r.target_station_id
+            WHERE r.recommendation_id = %s
             """,
             (recommendation_id,),
         )
@@ -204,20 +217,22 @@ def get_recommendation(
         return RecommendationDetail(
             recommendation_id=result[0],
             source_station_id=result[1],
-            target_station_id=result[2],
-            suggested_bike_count=result[3],
-            priority=result[4],
-            priority_score=result[5],
-            status=result[6],
-            created_at=result[7],
-            explanation=result[8],
-            evidence=result[9],
-            approved_by=result[10],
-            approved_at=result[11],
-            rejected_by=result[12],
-            rejected_at=result[13],
-            rejection_reason=result[14],
-            assigned_route_id=result[15],
+            source_station_name=result[2],
+            target_station_id=result[3],
+            target_station_name=result[4],
+            suggested_bike_count=result[5],
+            explanation=result[6],
+            priority=result[7],
+            priority_score=result[8],
+            status=result[9],
+            created_at=result[10],
+            evidence=result[11],
+            approved_by=result[12],
+            approved_at=result[13],
+            rejected_by=result[14],
+            rejected_at=result[15],
+            rejection_reason=result[16],
+            assigned_route_id=result[17],
         )
 
     except HTTPException:

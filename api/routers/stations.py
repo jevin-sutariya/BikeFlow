@@ -131,12 +131,11 @@ class NearbyStation(BaseModel):
 def list_stations(
     limit: int = Query(100, ge=1, le=1000, description="Max results"),
     offset: int = Query(0, ge=0, description="Offset for pagination"),
-    user: dict = Depends(get_current_user),
 ):
     """
     List all stations.
 
-    **Authorization:** All authenticated users
+    **Authorization:** Public read access
 
     Returns paginated list of all stations in the system.
     """
@@ -179,12 +178,11 @@ def list_stations(
 @router.get("/{station_id}", response_model=StationDetail, status_code=200)
 def get_station(
     station_id: str,
-    user: dict = Depends(get_current_user),
 ):
     """
     Get detailed information for a specific station.
 
-    **Authorization:** All authenticated users
+    **Authorization:** Public read access
 
     **Path Parameters:**
     - `station_id`: Station ID (e.g., "72")
@@ -343,12 +341,11 @@ def get_nearby_stations(
 @router.get("/{station_id}/status", response_model=LiveStationStatus, status_code=200)
 def get_station_status(
     station_id: str,
-    user: dict = Depends(get_current_user),
 ):
     """
     Get live status of a station from GBFS.
 
-    **Authorization:** All authenticated users
+    **Authorization:** Public read access
 
     Returns current bike/dock availability and operational status.
     """

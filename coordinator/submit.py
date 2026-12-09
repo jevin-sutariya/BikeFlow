@@ -19,7 +19,9 @@ def main() -> None:
     pipeline_id = args.pipeline_id or str(uuid.uuid4())
     topic = os.getenv("KAFKA_REQUEST_TOPIC", "bikeflow.pipeline.requests")
     producer = Producer({
-        "bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+        "bootstrap.servers": os.getenv(
+            "KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"
+        ),
         "client.id": "bikeflow-pipeline-submitter",
         "acks": "all",
         "enable.idempotence": True,

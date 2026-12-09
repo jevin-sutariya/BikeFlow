@@ -58,12 +58,12 @@ class RecommendationAgentTests(unittest.TestCase):
         source = {
             "station_id": "S1", "metric_id": 1, "latitude": 40.7000,
             "longitude": -73.9900, "available_bikes": 8.0,
-            "severity_weight": 3,
+            "flow_deviation": 8.0, "severity_weight": 3,
         }
         target = {
             "station_id": "T1", "metric_id": 2, "latitude": 40.7010,
             "longitude": -73.9900, "needed_bikes": 6.0,
-            "severity_weight": 4,
+            "flow_deviation": -6.0, "severity_weight": 4,
         }
         all_pairs, selected = agent._rank_pairs([source], [target])
         self.assertEqual(len(all_pairs), 1)

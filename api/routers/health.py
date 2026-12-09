@@ -6,11 +6,12 @@ Endpoints:
 """
 
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from datetime import datetime
 from typing import Dict, Any
 
 from database.connection import get_db_connection, DatabaseConnectionError
+from api.dependencies import require_role
 from utils import get_logger
 
 logger = get_logger(__name__)
@@ -46,7 +47,7 @@ class HealthResponse(BaseModel):
 
 
 @router.get("/services", response_model=HealthResponse, status_code=200)
-def get_services_health():
+def get_services_health(user: dict = Depends(require_role("admin", "manager"))):
     """
     Get detailed health status of all services.
 
@@ -93,26 +94,33 @@ def get_services_health():
     # 2. Kafka Health (optional)
     # ========================================================================
     try:
-        # Optional: Try to get Kafka bootstrap servers from config
-        from config import get_config
+        import os
+        from confluent_kafka.admin import AdminClient
 
-        config = get_config()
-        kafka_servers = config.kafka.bootstrap_servers
-
-        # For now, just report as unconfigured if no server info
+        kafka_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "")
         if not kafka_servers:
             services["kafka"] = ServiceStatus(
                 name="Kafka",
-                status="ok",
+                status="error",
                 details="Not configured",
                 checked_at=datetime.utcnow(),
             )
         else:
-            # In a real implementation, would attempt connection
+            admin = AdminClient(
+                {
+                    "bootstrap.servers": kafka_servers,
+                    "socket.timeout.ms": 3000,
+                    "request.timeout.ms": 3000,
+                }
+            )
+            metadata = admin.list_topics(timeout=4)
             services["kafka"] = ServiceStatus(
                 name="Kafka",
                 status="ok",
-                details=f"Configured: {kafka_servers}",
+                details=(
+                    f"Connected to {kafka_servers}; "
+                    f"{len(metadata.topics)} topic(s) visible"
+                ),
                 checked_at=datetime.utcnow(),
             )
     except Exception as e:

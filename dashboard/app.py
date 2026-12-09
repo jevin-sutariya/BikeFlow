@@ -1,17 +1,15 @@
-"""BikeFlow Streamlit Dashboard - Main Entry Point.
-
-Role-based interface for bike-sharing operations:
-- Public: Find nearby stations
-- Manager/Admin: Operations dashboard
-- Driver: Route execution
-"""
+"""BikeFlow Streamlit dashboard with one role-aware navigation."""
 
 import streamlit as st
-from dashboard.auth import initialize_session, is_authenticated, get_current_user as get_auth_user, login, logout, get_user_role
-
-# ============================================================================
-# Page Configuration
-# ============================================================================
+from dashboard.api_client import get_api_client
+from dashboard.auth import (
+    get_current_user,
+    get_user_role,
+    initialize_session,
+    is_authenticated,
+    login,
+    logout,
+)
 
 st.set_page_config(
     page_title="BikeFlow - Bike Sharing Optimization",
@@ -20,112 +18,122 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ============================================================================
-# Session Initialization
-# ============================================================================
-
 initialize_session()
-
-# ============================================================================
-# Styling
-# ============================================================================
-
 st.markdown(
     """
     <style>
-    .main {
-        padding: 20px;
-    }
-    .stMetric {
-        background-color: #f0f2f6;
-        padding: 20px;
-        border-radius: 10px;
-    }
+    .main { padding: 20px; }
+    .stMetric { background-color: #f0f2f6; padding: 16px; border-radius: 10px; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# ============================================================================
-# Authentication & Navigation
-# ============================================================================
+PUBLIC_SECTIONS = ["Public Map", "Stations"]
+MANAGER_SECTIONS = [
+    "Overview",
+    "Anomalies",
+    "Recommendations",
+    "Routes",
+    "Agent Execution",
+    "System Health",
+]
 
-if not is_authenticated():
-    # Login Page
-    st.title("🚴 BikeFlow")
-    st.subheader("Bike-Sharing Optimization System")
 
-    with st.container():
-        col1, col2, col3 = st.columns([1, 2, 1])
-
-        with col2:
-            st.write("---")
-            st.markdown("### Log In")
-
-            with st.form("login_form"):
-                username = st.text_input("Username", placeholder="admin")
-                password = st.text_input("Password", type="password", placeholder="password")
-                submit = st.form_submit_button("Log In", use_container_width=True)
-
-                if submit:
-                    if username and password:
-                        if login(username, password):
-                            st.success("✅ Login successful!")
-                            st.rerun()
-                        else:
-                            st.error("❌ Invalid credentials")
-                    else:
-                        st.error("Please enter username and password")
-
-            st.write("---")
-            st.markdown(
-                """
-                **Demo Accounts:**
-                - Admin: `admin` / `admin123`
-                - Manager: `manager` / `manager123`
-                - Driver 1: `driver1` / `driver123`
-                - Driver 2: `driver2` / `driver123`
-                """
+def render_login() -> None:
+    st.title("BikeFlow")
+    st.subheader("Bike-sharing operations and station availability")
+    left, center, right = st.columns([1, 1.5, 1])
+    with center:
+        st.markdown("### Sign in")
+        show_password = st.checkbox("Show password", key="show_login_password")
+        with st.form("bikeflow_login"):
+            username = st.text_input("Username")
+            password = st.text_input(
+                "Password",
+                type="default" if show_password else "password",
             )
+            submitted = st.form_submit_button("Log in", use_container_width=True)
+        if submitted:
+            if not username or not password:
+                st.error("Enter both username and password.")
+            elif login(username, password):
+                user = get_current_user() or {}
+                role = user.get("role")
+                st.session_state["main_navigation"] = (
+                    "Routes" if role == "driver" else "Overview"
+                )
+                st.rerun()
+            else:
+                st.error("Invalid username or password.")
+        st.caption("Public Map and Stations remain available without signing in.")
 
-else:
-    # Main Application
-    user = get_auth_user()
-    user_role = get_user_role()
 
-    # Sidebar with logout
+def render_logout() -> None:
+    user = get_current_user() or {}
+    st.title("Login / Logout")
+    st.write(f"Signed in as **{user.get('full_name', user.get('username', 'user'))}**.")
+    st.write(f"Role: **{(user.get('role') or 'unknown').title()}**")
+    if st.button("Log out", type="primary"):
+        get_api_client().logout()
+        logout()
+        st.session_state["main_navigation"] = "Public Map"
+        st.rerun()
+
+
+def main() -> None:
+    user = get_current_user()
+    role = get_user_role()
+    sections = list(PUBLIC_SECTIONS)
+    if role in {"admin", "manager"}:
+        sections.extend(MANAGER_SECTIONS)
+    elif role == "driver":
+        sections.append("Routes")
+    sections.append("Login / Logout")
+
     with st.sidebar:
-        st.markdown(f"### Welcome, {user['full_name']}")
-        st.markdown(f"**Role:** {user['role'].upper()}")
+        st.title("BikeFlow")
+        if user:
+            st.caption(
+                f"{user.get('full_name', user.get('username', 'User'))} "
+                f"· {(role or 'unknown').title()}"
+            )
+        selected = st.radio(
+            "Navigation",
+            sections,
+            key="main_navigation",
+        )
 
-        if st.button("🚪 Logout", use_container_width=True):
-            logout()
-            st.rerun()
+    if selected == "Public Map":
+        from dashboard.pages.stations import render_public_map
 
-        st.markdown("---")
+        render_public_map()
+    elif selected == "Stations":
+        from dashboard.pages.stations import render_stations
 
-    # Route based on role
-    if user_role == "admin" or user_role == "manager":
-        # Admin/Manager Dashboard
+        render_stations()
+    elif selected == "Login / Logout":
+        if is_authenticated():
+            render_logout()
+        else:
+            render_login()
+    elif role in {"admin", "manager"} and selected in MANAGER_SECTIONS:
         from dashboard.pages import manager
 
-        manager.render()
-
-    elif user_role == "driver":
-        # Driver Dashboard
+        manager.render_section(selected)
+    elif role == "driver" and selected == "Routes":
         from dashboard.pages import driver
 
         driver.render()
-
     else:
-        # Public Dashboard
-        from dashboard.pages import public_home
+        st.error("This section is unavailable for your account.")
+        st.info("Use Login / Logout to authenticate or choose a public section.")
 
-        public_home.render()
+    st.markdown("---")
+    st.caption("BikeFlow · Historical analytics and live GBFS availability are kept distinct.")
 
-# ============================================================================
-# Footer
-# ============================================================================
+
+main()
 
 st.markdown("---")
 st.markdown(

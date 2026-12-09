@@ -29,6 +29,7 @@ class AnomalyList(BaseModel):
 
     anomaly_id: int = Field(..., description="Anomaly ID")
     station_id: str = Field(..., description="Station ID")
+    station_name: Optional[str] = Field(None, description="Resolved station name")
     anomaly_type: str = Field(..., description="Type of anomaly")
     severity: str = Field(..., description="Severity: low, medium, high, critical")
     lifecycle_status: str = Field(..., description="Lifecycle status")
@@ -113,26 +114,28 @@ def list_anomalies(
         params = []
 
         if severity:
-            where_clauses.append("severity = %s")
+            where_clauses.append("a.severity = %s")
             params.append(severity)
 
         if status_filter:
-            where_clauses.append("lifecycle_status = %s")
+            where_clauses.append("a.lifecycle_status = %s")
             params.append(status_filter)
 
         if station_id:
-            where_clauses.append("station_id = %s")
+            where_clauses.append("a.station_id = %s")
             params.append(station_id)
 
         where_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
 
         cursor.execute(
             f"""
-            SELECT anomaly_id, station_id, anomaly_type, severity, lifecycle_status,
-                   detected_at, observed_value, expected_value
-            FROM station_anomalies
+            SELECT a.anomaly_id, a.station_id, s.station_name, a.anomaly_type,
+                   a.severity, a.lifecycle_status, a.detected_at,
+                   a.observed_value, a.expected_value
+            FROM station_anomalies a
+            LEFT JOIN stations s ON s.station_id = a.station_id
             WHERE {where_sql}
-            ORDER BY detected_at DESC
+            ORDER BY a.detected_at DESC
             LIMIT %s OFFSET %s
             """,
             params + [limit, offset],
@@ -146,12 +149,13 @@ def list_anomalies(
             AnomalyList(
                 anomaly_id=a[0],
                 station_id=a[1],
-                anomaly_type=a[2],
-                severity=a[3],
-                lifecycle_status=a[4],
-                detected_at=a[5],
-                observed_value=a[6],
-                expected_value=a[7],
+                station_name=a[2],
+                anomaly_type=a[3],
+                severity=a[4],
+                lifecycle_status=a[5],
+                detected_at=a[6],
+                observed_value=a[7],
+                expected_value=a[8],
             )
             for a in anomalies
         ]
@@ -180,11 +184,13 @@ def get_anomaly(
 
         cursor.execute(
             """
-            SELECT anomaly_id, station_id, anomaly_type, severity, lifecycle_status,
-                   detected_at, observed_value, expected_value, anomaly_score,
-                   description, evidence, resolved_at, created_at
-            FROM station_anomalies
-            WHERE anomaly_id = %s
+            SELECT a.anomaly_id, a.station_id, s.station_name, a.anomaly_type,
+                   a.severity, a.lifecycle_status, a.detected_at,
+                   a.observed_value, a.expected_value, a.anomaly_score,
+                   a.description, a.evidence, a.resolved_at, a.created_at
+            FROM station_anomalies a
+            LEFT JOIN stations s ON s.station_id = a.station_id
+            WHERE a.anomaly_id = %s
             """,
             (anomaly_id,),
         )
@@ -201,17 +207,18 @@ def get_anomaly(
         return AnomalyDetail(
             anomaly_id=result[0],
             station_id=result[1],
-            anomaly_type=result[2],
-            severity=result[3],
-            lifecycle_status=result[4],
-            detected_at=result[5],
-            observed_value=result[6],
-            expected_value=result[7],
-            anomaly_score=result[8],
-            description=result[9],
-            evidence=result[10],
-            resolved_at=result[11],
-            created_at=result[12],
+            station_name=result[2],
+            anomaly_type=result[3],
+            severity=result[4],
+            lifecycle_status=result[5],
+            detected_at=result[6],
+            observed_value=result[7],
+            expected_value=result[8],
+            anomaly_score=result[9],
+            description=result[10],
+            evidence=result[11],
+            resolved_at=result[12],
+            created_at=result[13],
         )
 
     except HTTPException:

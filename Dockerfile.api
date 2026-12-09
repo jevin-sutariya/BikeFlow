@@ -10,10 +10,14 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+ENV PYTHONPATH=/app
+
 # Copy application code
 COPY config/ ./config/
 COPY utils/ ./utils/
 COPY database/ ./database/
+COPY agents/ ./agents/
+COPY kafka/ ./kafka/
 COPY api/ ./api/
 COPY requirements-services.txt .
 

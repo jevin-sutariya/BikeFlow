@@ -1,0 +1,344 @@
+name: Maintenance & Dependency Updates
+
+on:
+  schedule:
+    # Run every Monday at 9 AM UTC
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+jobs:
+  # ============================================================================
+  # Update Dependencies
+  # ============================================================================
+
+  update-dependencies:
+    name: Update Python Dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install pip-tools
+        run: pip install pip-tools
+
+      - name: Update requirements
+        run: |
+          # Compile requirements with latest compatible versions
+          pip-compile --upgrade --resolver=backtracking requirements.txt -o requirements-updated.txt
+
+          # Compare and update if changed
+          if ! diff -q requirements.txt requirements-updated.txt > /dev/null 2>&1; then
+            mv requirements-updated.txt requirements.txt
+            echo "REQUIREMENTS_CHANGED=true" >> $GITHUB_ENV
+          else
+            echo "REQUIREMENTS_CHANGED=false" >> $GITHUB_ENV
+            rm -f requirements-updated.txt
+          fi
+
+      - name: Create pull request
+        if: env.REQUIREMENTS_CHANGED == 'true'
+        uses: peter-evans/create-pull-request@v5
+        with:
+          commit-message: 'chore: update Python dependencies'
+          title: 'chore: update Python dependencies'
+          body: |
+            ## Dependency Updates
+
+            This PR updates Python dependencies to their latest compatible versions.
+
+            Please review the changes and run tests before merging.
+          branch: chore/update-dependencies
+          delete-branch: true
+          labels: dependencies
+
+  # ============================================================================
+  # Code Quality Improvements
+  # ============================================================================
+
+  code-quality:
+    name: Code Quality Improvements
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install tools
+        run: |
+          pip install -r requirements.txt
+          pip install black isort
+
+      - name: Format code with black
+        run: black . --line-length=100
+
+      - name: Sort imports with isort
+        run: isort . --profile black
+
+      - name: Create pull request
+        if: github.event_name == 'schedule'
+        uses: peter-evans/create-pull-request@v5
+        with:
+          commit-message: 'style: auto-format code'
+          title: 'style: auto-format code with black and isort'
+          body: |
+            ## Code Formatting
+
+            This PR automatically formats the codebase using:
+            - Black (code formatter)
+            - isort (import sorter)
+
+            Please review and merge if everything looks good.
+          branch: style/auto-format
+          delete-branch: true
+          labels: style
+
+  # ============================================================================
+  # Database Maintenance
+  # ============================================================================
+
+  database-maintenance:
+    name: Database Maintenance
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: bikeflow
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run database maintenance
+        env:
+          POSTGRES_HOST: localhost
+          POSTGRES_DB: bikeflow
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+        run: |
+          python -c "
+          import psycopg2
+          from psycopg2.extras import RealDictCursor
+
+          conn = psycopg2.connect(
+              host='localhost',
+              database='bikeflow',
+              user='postgres',
+              password='test_password'
+          )
+
+          with conn.cursor(cursor_factory=RealDictCursor) as cur:
+              # Analyze tables
+              cur.execute('ANALYZE;')
+              print('✅ Analyzed all tables')
+
+              # Reindex if needed
+              cur.execute('''
+                  SELECT schemaname, tablename
+                  FROM pg_tables
+                  WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+              ''')
+              tables = cur.fetchall()
+              for table in tables:
+                  cur.execute(f'REINDEX TABLE {table[\"tablename\"]};')
+                  print(f'✅ Reindexed {table[\"tablename\"]}')
+
+              # Vacuum
+              conn.autocommit = True
+              cur.execute('VACUUM ANALYZE;')
+              print('✅ Vacuum and analyze completed')
+
+          conn.close()
+          "
+
+  # ============================================================================
+  # Documentation Check
+  # ============================================================================
+
+  documentation:
+    name: Documentation Checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check documentation
+        run: |
+          # Check if README.md exists and is not empty
+          if [ ! -f README.md ] || [ ! -s README.md ]; then
+            echo "❌ README.md is missing or empty"
+            exit 1
+          fi
+
+          # Check for missing docstrings in key files
+          python -m pydoc -k . > /dev/null 2>&1 || true
+
+          echo "✅ Documentation checks passed"
+
+      - name: Validate CHANGELOG
+        run: |
+          if [ ! -f CHANGELOG.md ]; then
+            echo "⚠️  CHANGELOG.md not found, creating template..."
+            cat > CHANGELOG.md << 'EOF'
+          # Changelog
+
+          All notable changes to this project will be documented in this file.
+
+          The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+          and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+          ## [Unreleased]
+
+          ### Added
+          - New features
+
+          ### Changed
+          - Changes to existing functionality
+
+          ### Deprecated
+          - Soon-to-be removed features
+
+          ### Removed
+          - Removed features
+
+          ### Fixed
+          - Bug fixes
+
+          ### Security
+          - Security fixes
+          EOF
+            echo "Created CHANGELOG.md template"
+          fi
+
+  # ============================================================================
+  # Performance Monitoring
+  # ============================================================================
+
+  performance-audit:
+    name: Performance Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install profiling tools
+        run: pip install -r requirements.txt memory-profiler line-profiler
+
+      - name: Analyze code complexity
+        run: |
+          pip install radon
+
+          echo "## Code Complexity Report" > complexity-report.md
+          echo "" >> complexity-report.md
+
+          echo "### Cyclomatic Complexity" >> complexity-report.md
+          radon cc . -a -s >> complexity-report.md || true
+
+          echo "" >> complexity-report.md
+          echo "### Maintainability Index" >> complexity-report.md
+          radon mi . -s >> complexity-report.md || true
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-audit-report
+          path: complexity-report.md
+        continue-on-error: true
+
+  # ============================================================================
+  # Stale Issue/PR Cleanup
+  # ============================================================================
+
+  stale-issue-cleanup:
+    name: Close Stale Issues and PRs
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/stale@v9
+        with:
+          stale-issue-message: 'This issue is stale because it has been open for 30 days with no activity. It will be closed in 7 days.'
+          stale-pr-message: 'This PR is stale because it has been open for 14 days with no activity. It will be closed in 7 days.'
+          days-before-stale: 30
+          days-before-close: 7
+          stale-issue-label: 'stale'
+          stale-pr-label: 'stale'
+          operations-per-run: 100
+          remove-stale-when-updated: true
+
+  # ============================================================================
+  # Workflow Completion Notification
+  # ============================================================================
+
+  notify-completion:
+    name: Notify Completion
+    runs-on: ubuntu-latest
+    needs: [ update-dependencies, code-quality, database-maintenance, documentation, performance-audit, stale-issue-cleanup ]
+    if: always()
+
+    steps:
+      - name: Create workflow summary
+        run: |
+          echo "## Maintenance Workflow Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Step | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Update Dependencies | ${{ needs.update-dependencies.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Code Quality | ${{ needs.code-quality.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Database Maintenance | ${{ needs.database-maintenance.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Documentation | ${{ needs.documentation.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Performance Audit | ${{ needs.performance-audit.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Stale Cleanup | ${{ needs.stale-issue-cleanup.result }} |" >> $GITHUB_STEP_SUMMARY

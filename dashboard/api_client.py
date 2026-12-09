@@ -3,6 +3,8 @@
 Wrapper for FastAPI backend communication with error handling and caching.
 """
 
+import os
+
 import requests
 import streamlit as st
 from typing import List, Dict, Any, Optional
@@ -10,7 +12,10 @@ from datetime import datetime, timedelta
 import json
 
 # Configuration
-API_BASE_URL = "http://localhost:8000"
+API_BASE_URL = os.getenv(
+    "API_BASE_URL",
+    "http://api:8080"
+)
 API_TIMEOUT = 10
 
 
@@ -37,6 +42,7 @@ class APIClient:
                 st.error("Session expired. Please log in again.")
                 if "auth_token" in st.session_state:
                     del st.session_state.auth_token
+                st.session_state.user = None
                 st.rerun()
 
             if response.status_code == 403:
@@ -66,10 +72,25 @@ class APIClient:
                 timeout=self.timeout,
             )
 
+            if response.status_code == 401:
+                return None
             return self._handle_response(response)
         except Exception as e:
             st.error(f"Login failed: {str(e)}")
             return None
+
+    def logout(self) -> bool:
+        """Notify the API before the client clears the local session."""
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/v1/auth/logout",
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            return self._handle_response(response) is not None
+        except Exception as e:
+            st.error(f"Logout request failed: {str(e)}")
+            return False
 
     def get_current_user(self) -> Optional[Dict[str, Any]]:
         """Get current user info."""
@@ -89,12 +110,37 @@ class APIClient:
     # Stations
     # ========================================================================
 
-    @st.cache_data(ttl=300)
-    def get_stations(self, _limit: int = 100) -> Optional[List[Dict[str, Any]]]:
-        """Get all stations (cached 5 min)."""
+    def get_station_catalog_page(
+        self,
+        limit: int = 250,
+        offset: int = 0,
+        search: Optional[str] = None,
+        status_filter: str = "all",
+    ) -> Optional[Dict[str, Any]]:
+        """Get a public, batched page of GBFS station data."""
+        try:
+            params = {
+                "limit": limit,
+                "offset": offset,
+                "status_filter": status_filter,
+            }
+            if search:
+                params["search"] = search
+            response = requests.get(
+                f"{self.base_url}/api/v1/stations/map",
+                params=params,
+                timeout=self.timeout,
+            )
+            return self._handle_response(response)
+        except Exception as e:
+            st.error(f"Failed to get station catalog: {str(e)}")
+            return None
+
+    def get_stations(self, limit: int = 100) -> Optional[List[Dict[str, Any]]]:
+        """Get all stations."""
         try:
             response = requests.get(
-                f"{self.base_url}/api/v1/stations?limit={_limit}",
+                f"{self.base_url}/api/v1/stations?limit={limit}",
                 headers=self._get_headers(),
                 timeout=self.timeout,
             )
@@ -157,6 +203,11 @@ class APIClient:
                 headers=self._get_headers(),
                 timeout=self.timeout,
             )
+
+            if response.status_code == 404:
+                error = response.json().get("error")
+                if error == f"No status data for station {station_id}":
+                    return None
 
             return self._handle_response(response)
         except Exception as e:
@@ -319,12 +370,34 @@ class APIClient:
             st.error(f"Failed to get route: {str(e)}")
             return None
 
-    def create_route(self, recommendation_ids: List[int], truck_id: str) -> Optional[Dict[str, Any]]:
+    def get_route_resources(self) -> Optional[Dict[str, Any]]:
+        """Get active trucks and accepted recommendations eligible for routing."""
+        try:
+            response = requests.get(
+                f"{self.base_url}/api/v1/routes/resources",
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            return self._handle_response(response)
+        except Exception as e:
+            st.error(f"Failed to get route resources: {str(e)}")
+            return None
+
+    def create_route(
+        self,
+        recommendation_ids: List[int],
+        truck_id: str,
+        starting_station_id: str,
+    ) -> Optional[Dict[str, Any]]:
         """Create route from recommendations."""
         try:
             response = requests.post(
                 f"{self.base_url}/api/v1/routes",
-                json={"recommendation_ids": recommendation_ids, "truck_id": truck_id},
+                json={
+                    "recommendation_ids": recommendation_ids,
+                    "truck_id": truck_id,
+                    "starting_station_id": starting_station_id,
+                },
                 headers=self._get_headers(),
                 timeout=self.timeout,
             )
@@ -469,6 +542,76 @@ class APIClient:
 
             return self._handle_response(response)
         except Exception as e:
+            st.error(f"Failed to fetch service health: {str(e)}")
+            return None
+
+    def get_dashboard_overview(self) -> Optional[Dict[str, Any]]:
+        """Get operational overview metrics and name-resolved records."""
+        try:
+            response = requests.get(
+                f"{self.base_url}/api/v1/overview",
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            return self._handle_response(response)
+        except Exception as e:
+            st.error(f"Failed to fetch dashboard overview: {str(e)}")
+            return None
+
+    def start_agent_execution(self, execution_type: str) -> Optional[Dict[str, Any]]:
+        """Submit an asynchronous agent execution request."""
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/v1/agent-executions",
+                json={"execution_type": execution_type},
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            return self._handle_response(response)
+        except Exception as e:
+            st.error(f"Failed to start agent execution: {str(e)}")
+            return None
+
+    def get_agent_executions(
+        self, limit: int = 20, offset: int = 0
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Get recent agent execution history."""
+        try:
+            response = requests.get(
+                f"{self.base_url}/api/v1/agent-executions",
+                params={"limit": limit, "offset": offset},
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            return self._handle_response(response)
+        except Exception as e:
+            st.error(f"Failed to get agent execution history: {str(e)}")
+            return None
+
+    def get_agent_execution(self, execution_id: str) -> Optional[Dict[str, Any]]:
+        """Get current status and results for one execution."""
+        try:
+            response = requests.get(
+                f"{self.base_url}/api/v1/agent-executions/{execution_id}",
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            return self._handle_response(response)
+        except Exception as e:
+            st.error(f"Failed to get agent execution: {str(e)}")
+            return None
+
+    def retry_agent_execution(self, execution_id: str) -> Optional[Dict[str, Any]]:
+        """Retry a failed execution by submitting a new tracked run."""
+        try:
+            response = requests.post(
+                f"{self.base_url}/api/v1/agent-executions/{execution_id}/retry",
+                headers=self._get_headers(),
+                timeout=self.timeout,
+            )
+            return self._handle_response(response)
+        except Exception as e:
+            st.error(f"Failed to retry agent execution: {str(e)}")
             return None
 
 

@@ -253,24 +253,16 @@ def render():
             # Prepare stops with coordinates
             stops_with_coords = []
             for stop in selected_route["stops"]:
-                # Get station detail to get coordinates
-                # For now, use placeholder (in real app, would fetch station coords)
-                stops_with_coords.append(
-                    {
-                        "sequence": stop["sequence"],
-                        "station_name": stop["station_name"],
-                        "latitude": 40.7128 + (stop["sequence"] * 0.01),  # Placeholder
-                        "longitude": -74.0060 + (stop["sequence"] * 0.01),  # Placeholder
-                        "stop_type": stop["stop_type"],
-                        "status": stop["status"],
-                    }
+                if stop.get("latitude") is not None and stop.get("longitude") is not None:
+                    stops_with_coords.append(stop)
+
+            if len(stops_with_coords) == len(selected_route["stops"]):
+                render_route_map(stops_with_coords)
+            else:
+                st.warning(
+                    "The route map is unavailable because one or more stops "
+                    "do not have station coordinates."
                 )
-
-            # Render map
-            render_route_map(stops_with_coords)
-
-            st.markdown("---")
-            st.info("⚠️ Map coordinates are placeholders. Real app would use actual station locations.")
         else:
             st.info("No routes available")
 

@@ -1,0 +1,295 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, refactor2, develop ]
+  pull_request:
+    branches: [ main, refactor2, develop ]
+
+env:
+  REGISTRY: ghcr.io
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  # ============================================================================
+  # Code Quality & Testing
+  # ============================================================================
+
+  lint-and-test:
+    name: Lint, Type Check & Unit Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: bikeflow_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest-cov black flake8 mypy
+
+      - name: Lint with flake8
+        run: |
+          # Stop the build if there are Python syntax errors or undefined names
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          # Exit-zero treats all errors as warnings
+          flake8 . --count --exit-zero --max-complexity=10 --max-line-length=100 --statistics
+        continue-on-error: true
+
+      - name: Format check with black
+        run: black --check . --line-length=100
+        continue-on-error: true
+
+      - name: Type check with mypy
+        run: |
+          mypy agents/ coordinator/ database/ utils/ api/ --ignore-missing-imports
+        continue-on-error: true
+
+      - name: Run pytest with coverage
+        env:
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: 5432
+          POSTGRES_DB: bikeflow_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+          DATABASE_URL: postgresql://postgres:test_password@localhost:5432/bikeflow_test
+        run: |
+          pytest tests/ -v --cov=. --cov-report=xml --cov-report=html --tb=short
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+          flags: unittests
+          name: codecov-umbrella
+        continue-on-error: true
+
+      - name: Archive coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: htmlcov/
+
+  # ============================================================================
+  # Docker Image Builds
+  # ============================================================================
+
+  build-docker-images:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: lint-and-test
+
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      matrix:
+        dockerfile:
+          - path: Dockerfile
+            name: spark-preprocess
+            tag: spark-preprocess
+          - path: Dockerfile.agent
+            name: agents-worker
+            tag: agents-worker
+          - path: Dockerfile.api
+            name: api-server
+            tag: api-server
+          - path: Dockerfile.dashboard
+            name: dashboard
+            tag: dashboard
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.dockerfile.tag }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./${{ matrix.dockerfile.path }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ============================================================================
+  # Integration Tests (Optional)
+  # ============================================================================
+
+  integration-tests:
+    name: Integration Tests with Docker Compose
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create .env file for testing
+        run: |
+          cat > .env << EOF
+          APP_ENV=test
+          LOG_LEVEL=INFO
+          POSTGRES_DB=bikeflow
+          POSTGRES_USER=postgres
+          POSTGRES_PASSWORD=postgres
+          POSTGRES_PORT=5433
+          KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+          KAFKA_REQUEST_TOPIC=bikeflow.pipeline.requests
+          KAFKA_EVENT_TOPIC=bikeflow.agent.events
+          JWT_SECRET=test-secret-key
+          API_PORT=8080
+          CORS_ORIGINS=["http://localhost:3000","http://localhost:8501"]
+          STREAMLIT_API_URL=http://api-server:8080
+          EOF
+
+      - name: Start services with Docker Compose
+        run: docker-compose up -d postgres kafka
+
+      - name: Wait for services to be healthy
+        run: |
+          timeout 60 bash -c 'until docker-compose exec -T postgres pg_isready -U postgres; do sleep 2; done'
+          timeout 60 bash -c 'until docker-compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list; do sleep 2; done'
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run integration tests
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5433/bikeflow
+        run: pytest tests/test_all_phases.py -v --tb=short
+
+      - name: Stop services
+        if: always()
+        run: docker-compose down -v
+
+  # ============================================================================
+  # Security Scan
+  # ============================================================================
+
+  security-scan:
+    name: Security Vulnerability Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit safety
+
+      - name: Run Bandit security scan
+        run: bandit -r . -ll --skip B101,B601 -f json -o bandit-report.json
+        continue-on-error: true
+
+      - name: Run Safety check
+        run: safety check --json
+        continue-on-error: true
+
+      - name: Upload Bandit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-scan-report
+          path: bandit-report.json
+        continue-on-error: true
+
+  # ============================================================================
+  # Build Status Check
+  # ============================================================================
+
+  build-status:
+    name: Build Status
+    runs-on: ubuntu-latest
+    needs: [ lint-and-test, build-docker-images, integration-tests ]
+    if: always()
+
+    steps:
+      - name: Check build status
+        run: |
+          if [ "${{ needs.lint-and-test.result }}" != "success" ]; then
+            echo "❌ Lint and tests failed"
+            exit 1
+          fi
+          if [ "${{ needs.build-docker-images.result }}" != "success" ]; then
+            echo "❌ Docker builds failed"
+            exit 1
+          fi
+          if [ "${{ needs.integration-tests.result }}" == "failure" ]; then
+            echo "❌ Integration tests failed"
+            exit 1
+          fi
+          echo "✅ All checks passed!"
+
+      - name: Post success comment on PR
+        if: success() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '✅ All CI/CD checks passed! Ready to review.'
+            })

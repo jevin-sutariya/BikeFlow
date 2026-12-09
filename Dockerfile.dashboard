@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir -r requirements-dashboard.txt
 COPY config/ ./config/
 COPY dashboard/ ./dashboard/
 COPY utils/ ./utils/
+COPY .streamlit/ ./.streamlit/
 
 # Create non-root user
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app

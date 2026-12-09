@@ -21,7 +21,7 @@ class KafkaEventPublisher:
         self.topic = os.getenv("KAFKA_EVENT_TOPIC", "bikeflow.agent.events")
         self.producer = Producer({
             "bootstrap.servers": os.getenv(
-                "KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"
+                "KAFKA_BOOTSTRAP_SERVERS", "kafka:9092"
             ),
             "client.id": "bikeflow-langgraph-coordinator",
             "acks": "all",

@@ -10,7 +10,7 @@ No external API library dependencies - pure HTTP requests.
 import json
 import time
 from typing import Dict, List, Any, Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 import urllib.request
 import urllib.error
@@ -18,6 +18,18 @@ import urllib.error
 from utils import get_logger
 
 logger = get_logger(__name__)
+
+MIN_VALID_GBFS_TIMESTAMP = 946684800
+
+
+def _parse_gbfs_timestamp(value: Any) -> Optional[datetime]:
+    try:
+        timestamp = int(value)
+        if timestamp < MIN_VALID_GBFS_TIMESTAMP:
+            return None
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 @dataclass
@@ -135,6 +147,9 @@ class CitiBikeAPIClient:
         if not status_data:
             logger.error("Could not fetch station status")
             return []
+        feed_timestamp = _parse_gbfs_timestamp(status_data.get("last_updated"))
+        if feed_timestamp is None:
+            raise ValueError("GBFS station status feed has no last_updated timestamp")
 
         # Fetch station info (coordinates, name)
         info_data = self._fetch_station_info()
@@ -157,6 +172,9 @@ class CitiBikeAPIClient:
             if not info:
                 logger.debug(f"No info found for station {station_id}, skipping")
                 continue
+            last_updated = (
+                _parse_gbfs_timestamp(status.get("last_reported")) or feed_timestamp
+            )
 
             stations.append(
                 StationStatus(
@@ -170,7 +188,7 @@ class CitiBikeAPIClient:
                     is_installed=status.get("is_installed", False),
                     is_renting=status.get("is_renting", False),
                     is_returning=status.get("is_returning", False),
-                    last_updated=datetime.utcnow(),
+                    last_updated=last_updated,
                 )
             )
 
