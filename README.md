@@ -4,8 +4,8 @@
 **Current branch:** `features/agent-implementation`  
 **Documentation status:** December 4, 2026
 
-> **Project status (8 December 2026):** The PostgreSQL 16 Docker service and BikeFlow schema are working. FastAPI exposes read-only station and hourly-metric endpoints; a separate Streamlit container calls the API and provides date/station filters. Both services have been verified against PostgreSQL, but the station and hourly-metric tables currently contain zero rows, so the dashboard displays an empty-data message. The full agent workflow and Kafka coordination remain unimplemented.
-BikeFlow processes historical NYC Citi Bike trip data, calculates station-level demand baselines, identifies abnormal activity, and generates deterministic bicycle redistribution recommendations. Independent Python agents are coordinated by LangGraph, connected to an asynchronous Kafka request/event channel, and backed by PostgreSQL.
+> **Project status (8 December 2026):** The repository contains the PostgreSQL schema, three data-analysis agents, a LangGraph workflow coordinator, and Kafka request/event integration. End-to-end execution against the current Docker services still needs to be verified in the target environment.
+BikeFlow processes historical NYC Citi Bike trip data, calculates station-level demand baselines, identifies abnormal activity, and generates deterministic bicycle redistribution recommendations. The Demand, Anomaly, and Recommendation agents are coordinated by LangGraph, with Kafka carrying pipeline requests and lifecycle events and PostgreSQL storing results.
 
 ## Table of Contents
 
@@ -68,7 +68,7 @@ The agents have separate responsibilities and data lifecycles:
 - Anomaly detection depends on those baselines.
 - Recommendation generation consumes both baselines and anomaly signals.
 
-LangGraph maintains workflow state and node transitions. Kafka receives pipeline requests and publishes lifecycle events without implementing the numerical workflow itself. PostgreSQL is the authoritative persisted state. Docker packages the database, broker, preprocessing, and worker runtimes into a reproducible environment.
+LangGraph executes these dependent stages in order and carries their results as pipeline state. Kafka accepts pipeline requests and reports lifecycle events; PostgreSQL remains the source of persisted agent results.
 
 ---
 
@@ -89,7 +89,7 @@ LangGraph maintains workflow state and node transitions. Kafka receives pipeline
 | Docker / Docker Compose | Runs PostgreSQL, Kafka, Spark preprocessing, and the workflow worker |
 | Streamlit | Dependency and [dashboard/app.py](dashboard/app.py) placeholder are present, but no Streamlit application is implemented |
 | FastAPI | Dependency is present in the local environment lock file, but [api/main.py](api/main.py) is empty |
-| pytest | Test framework declared in the full local environment; no complete pytest integration suite is present |
+| pytest | Test framework; focused tests cover graph sequencing and agent calculations, but there is no end-to-end integration suite |
 
 There is no standalone LangChain chain, tool, prompt chain, or LLM integration in the application code.
 
@@ -414,37 +414,42 @@ The recommendation is a historical redistribution suggestion, not confirmation o
 
 ### LangGraph
 
-The shared [coordinator/state.py](coordinator/state.py) state is a `TypedDict` containing:
-
-- `pipeline_id`
-- `requested_at`
-- `demand_result`
-- `anomaly_result`
-- `recommendation_result`
-- `pipeline_status`
-- `pipeline_error`
-
-The graph compiled in [coordinator/graph.py](coordinator/graph.py) is:
+The shared [coordinator/state.py](coordinator/state.py) `TypedDict` carries the
+pipeline ID, request time, each agent result, pipeline status, and failure
+details. The compiled graph in [coordinator/graph.py](coordinator/graph.py)
+coordinates the agents in dependency order:
 
 ```mermaid
 flowchart LR
-    START --> Demand[demand]
-    Demand --> Anomaly[anomaly]
-    Anomaly --> Recommendation[recommendation]
-    Recommendation --> Complete[complete]
+    START --> Started[pipeline_started]
+    Started --> Demand[demand]
+    Demand -->|success| Anomaly[anomaly]
+    Demand -->|failure| Failed[failure]
+    Anomaly -->|success| Recommendation[recommendation]
+    Anomaly -->|failure| Failed
+    Recommendation -->|success| Complete[complete]
+    Recommendation -->|failure| Failed
     Complete --> END
+    Failed --> END
 ```
 
-Each node calls [coordinator/agent_execution.py](coordinator/agent_execution.py), which opens a PostgreSQL connection, inserts a running `agent_runs` row, runs the agent, commits completed state, and updates `failed` state on exceptions.
+Each agent node calls
+[coordinator/agent_execution.py](coordinator/agent_execution.py), which records
+the run in `agent_runs`, persists its summary and pipeline context, and records
+failed runs before returning an error to the graph. The Recommendation agent
+receives the Anomaly run ID created by the same pipeline instead of selecting
+an unrelated globally latest run.
 
-Individual agent execution IDs are:
+The graph publishes pipeline and per-agent lifecycle events through the
+provided Kafka event publisher. Agent-stage failures take the explicit
+`failure` route and publish `agent.failed` and `pipeline.failed`; successful
+execution publishes `pipeline.completed`. Event publication is best-effort so
+a reporting failure does not interrupt the database-backed agent work.
 
-- Added to each node result as `agent_run_id`.
-- Stored under `demand_result`, `anomaly_result`, and `recommendation_result` in LangGraph state.
-- Summarized by the `complete` node as `demand_run_id`, `anomaly_run_id`, and `recommendation_run_id`.
-- Published in pipeline and stage events.
-
-There is no conditional graph branch or retry graph. An exception leaves execution in the worker's failure path rather than continuing to later nodes. LangGraph is used instead of a monolithic script because it makes state, node responsibilities, execution order, and stage events explicit.
+The Kafka worker commits each processed request after graph execution. The
+workflow does not currently have durable LangGraph checkpointing, automatic
+stage retries, or a dead-letter topic; those would require additional
+idempotency and recovery design.
 
 ### Apache Kafka
 
@@ -1273,7 +1278,7 @@ The live database was checked on December 4, 2026. Counts are point-in-time evid
 | Partially implemented | Missing-hour preprocessing | Backfill exists in database state, but Spark output does not generate zero-hour rows |
 | Partially implemented | Dashboard | Directory/file placeholder is present; no UI |
 | Partially implemented | API | Directory/file placeholder is present; no routes |
-| Partially implemented | Automated tests | One recommendation unit-test file |
+| Partially implemented | Automated tests | Focused recommendation and coordinator tests; no end-to-end integration suite |
 | Partially implemented | Kafka failure handling | Worker commits failed requests and publishes failure events, but has no retry/DLQ system |
 | Planned | Live station inventory | Not present in source data |
 | Planned | Real-time Citi Bike ingestion | Not implemented |

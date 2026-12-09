@@ -129,6 +129,24 @@ class RecommendationAgent:
             )
         return row[0]
 
+    def _validate_anomaly_run(self, cur, anomaly_run_id):
+        cur.execute(
+            """
+            SELECT agent_run_id
+            FROM agent_runs
+            WHERE agent_run_id = %s
+              AND agent_name = 'anomaly'
+              AND status = 'completed'
+            """,
+            (anomaly_run_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise ValueError(
+                "The supplied Anomaly Agent run does not exist or is not completed."
+            )
+        return row[0]
+
     def _load_snapshot(self, cur):
         """Find a recent hour represented by enough stations for comparison."""
         cur.execute(
@@ -372,7 +390,9 @@ class RecommendationAgent:
 
         return pairs, selected
 
-    def run(self, conn, agent_run_id) -> dict[str, Any]:
+    def run(
+        self, conn, agent_run_id, anomaly_run_id=None
+    ) -> dict[str, Any]:
         """Create pending redistribution recommendations in the caller's transaction."""
         if agent_run_id is None:
             raise ValueError("agent_run_id is required")
@@ -389,7 +409,12 @@ class RecommendationAgent:
             if total_metrics == 0:
                 raise ValueError("station_hourly_metrics contains no records")
 
-            anomaly_run_id = self._load_latest_anomaly_run(cur)
+            if anomaly_run_id is None:
+                anomaly_run_id = self._load_latest_anomaly_run(cur)
+            else:
+                anomaly_run_id = self._validate_anomaly_run(
+                    cur, anomaly_run_id
+                )
             snapshot_time = self._load_snapshot(cur)
             station_rows = self._load_station_snapshot(
                 cur, snapshot_time, anomaly_run_id
