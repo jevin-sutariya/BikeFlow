@@ -142,7 +142,7 @@ services:
 volumes:
   postgres_data:
     external: true
-    name: bikeflow_postgres_data
+    name: bikeflow-main_postgres_data
 
   kafka_data:
     name: bikeflow_kafka_workflow_data

@@ -49,11 +49,13 @@ def build_bikeflow_graph(
             )
 
     def pipeline_started(state: BikeFlowState) -> dict[str, Any]:
-        publish_event({
-            "event_type": "pipeline.started",
-            "pipeline_id": state["pipeline_id"],
-            "requested_at": state.get("requested_at"),
-        })
+        publish_event(
+            {
+                "event_type": "pipeline.started",
+                "pipeline_id": state["pipeline_id"],
+                "requested_at": state.get("requested_at"),
+            }
+        )
         return {"pipeline_status": "running"}
 
     def run_stage(
@@ -64,11 +66,13 @@ def build_bikeflow_graph(
         runner: AgentRunner,
         runner_kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        publish_event({
-            "event_type": "agent.started",
-            "stage": stage,
-            "pipeline_id": state["pipeline_id"],
-        })
+        publish_event(
+            {
+                "event_type": "agent.started",
+                "stage": stage,
+                "pipeline_id": state["pipeline_id"],
+            }
+        )
         try:
             result = runner(**runner_kwargs)
             if not isinstance(result, dict):
@@ -88,13 +92,15 @@ def build_bikeflow_graph(
                 "pipeline_error": str(exc)[:4000],
             }
 
-        publish_event({
-            "event_type": "agent.completed",
-            "stage": stage,
-            "pipeline_id": state["pipeline_id"],
-            "agent_run_id": run_id,
-            "result_summary": result,
-        })
+        publish_event(
+            {
+                "event_type": "agent.completed",
+                "stage": stage,
+                "pipeline_id": state["pipeline_id"],
+                "agent_run_id": run_id,
+                "result_summary": result,
+            }
+        )
         return {result_key: result}
 
     def demand_node(state: BikeFlowState) -> dict[str, Any]:
@@ -118,6 +124,7 @@ def build_bikeflow_graph(
     def recommendation_node(state: BikeFlowState) -> dict[str, Any]:
         anomaly_result = state.get("anomaly_result") or {}
         anomaly_run_id = anomaly_result.get("agent_run_id")
+
         if not anomaly_run_id:
             return {
                 "pipeline_status": "failed",
@@ -126,7 +133,10 @@ def build_bikeflow_graph(
                     "Recommendation requires the Anomaly run from this pipeline."
                 ),
             }
-        return run_stage(
+
+        # Executes the Recommendation Agent and stores its result.
+        # The PostgreSQL transaction is committed before this returns.
+        stage_result = run_stage(
             state,
             stage="recommendation",
             result_key="recommendation_result",
@@ -137,38 +147,90 @@ def build_bikeflow_graph(
             },
         )
 
+        # Stop if the Recommendation Agent failed.
+        if stage_result.get("pipeline_status") == "failed":
+            return stage_result
+
+        recommendation_result = stage_result["recommendation_result"]
+        recommendations = recommendation_result.get("generated_recommendations", [])
+
+        published = 0
+        failed = 0
+
+        # Publish each recommendation to the dedicated Kafka topic.
+        if event_publisher is not None:
+            for recommendation in recommendations:
+                try:
+                    success = event_publisher.publish_recommendation(
+                        recommendation=recommendation,
+                        pipeline_id=state["pipeline_id"],
+                        agent_run_id=recommendation_result["agent_run_id"],
+                    )
+
+                    if success:
+                        published += 1
+                    else:
+                        failed += 1
+
+                except Exception:
+                    logger.exception(
+                        "Failed to publish recommendation %s",
+                        recommendation.get("recommendation_id"),
+                    )
+                    failed += 1
+
+        # Track Kafka publishing results alongside the agent result.
+        recommendation_result["recommendations_published"] = published
+        recommendation_result["recommendation_publish_failures"] = failed
+
+        if failed:
+            logger.warning(
+                "Pipeline %s: %s recommendations published, %s failed",
+                state["pipeline_id"],
+                published,
+                failed,
+            )
+
+        return stage_result
+
     def complete_node(state: BikeFlowState) -> dict[str, Any]:
         recommendation_result = state.get("recommendation_result") or {}
-        publish_event({
-            "event_type": "pipeline.completed",
-            "pipeline_id": state["pipeline_id"],
-            "agent_run_ids": {
-                "demand": (state.get("demand_result") or {}).get("agent_run_id"),
-                "anomaly": (state.get("anomaly_result") or {}).get("agent_run_id"),
-                "recommendation": recommendation_result.get("agent_run_id"),
-            },
-            "recommendations_created": recommendation_result.get(
-                "recommendations_created", 0
-            ),
-        })
+        publish_event(
+            {
+                "event_type": "pipeline.completed",
+                "pipeline_id": state["pipeline_id"],
+                "agent_run_ids": {
+                    "demand": (state.get("demand_result") or {}).get("agent_run_id"),
+                    "anomaly": (state.get("anomaly_result") or {}).get("agent_run_id"),
+                    "recommendation": recommendation_result.get("agent_run_id"),
+                },
+                "recommendations_created": recommendation_result.get(
+                    "recommendations_created", 0
+                ),
+            }
+        )
         return {"pipeline_status": "completed"}
 
     def failure_node(state: BikeFlowState) -> dict[str, Any]:
         pipeline_id = state["pipeline_id"]
         failed_stage = state.get("failed_stage", "unknown")
         error = state.get("pipeline_error", "Pipeline failed")
-        publish_event({
-            "event_type": "agent.failed",
-            "stage": failed_stage,
-            "pipeline_id": pipeline_id,
-            "error": error,
-        })
-        publish_event({
-            "event_type": "pipeline.failed",
-            "pipeline_id": pipeline_id,
-            "failed_stage": failed_stage,
-            "error": error,
-        })
+        publish_event(
+            {
+                "event_type": "agent.failed",
+                "stage": failed_stage,
+                "pipeline_id": pipeline_id,
+                "error": error,
+            }
+        )
+        publish_event(
+            {
+                "event_type": "pipeline.failed",
+                "pipeline_id": pipeline_id,
+                "failed_stage": failed_stage,
+                "error": error,
+            }
+        )
         return {"pipeline_status": "failed"}
 
     def route_after_stage(state: BikeFlowState) -> str:
