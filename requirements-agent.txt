@@ -4,3 +4,5 @@ python-dotenv>=1.0,<2
 langgraph>=1.0,<2
 # Kafka dependency
 kafka-python==3.0.13
+psycopg2-binary==2.9.13
+python-dotenv==1.2.4
