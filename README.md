@@ -1,10 +1,9 @@
 # BikeFlow - Distributed AI-Based Bike-Sharing Management System
 
 **Course:** Distributed Systems Design (DSD)  
-**Current branch:** `features/agent-implementation`  
-**Documentation status:** December 4, 2026
+**Documentation verified:** December 9, 2026
 
-BikeFlow processes historical NYC Citi Bike trip data, calculates station-level demand baselines, identifies abnormal activity, and generates deterministic bicycle redistribution recommendations. Independent Python agents are coordinated by LangGraph, connected to an asynchronous Kafka request/event channel, and backed by PostgreSQL.
+BikeFlow combines historical NYC Citi Bike analysis with a public live station directory. Demand, anomaly, and recommendation agents are coordinated by LangGraph and Kafka, with PostgreSQL as the durable store. A FastAPI service exposes public station data and role-protected operations; a Streamlit dashboard provides public map/station views and authenticated manager and driver workflows.
 
 ## Table of Contents
 
@@ -31,9 +30,9 @@ BikeFlow processes historical NYC Citi Bike trip data, calculates station-level 
 
 ### Problem statement
 
-Bike-sharing operators must balance bicycle availability across stations. Historical trip records reveal recurring station-hour demand patterns, but unusual pickup or return activity can create temporary surpluses and deficits. BikeFlow provides a reproducible, distributed analysis pipeline for identifying such patterns and proposing redistribution actions.
+Bike-sharing operators must balance bicycle availability across stations. Historical trip records reveal recurring station-hour demand patterns, while live Citi Bike GBFS data can show current station availability. BikeFlow separates those sources: historical analysis proposes redistribution actions, and the public station directory displays live availability when the feed provides it.
 
-The current system operates on historical Citi Bike data. It does not consume a live Citi Bike API and does not confirm real-time bicycle inventory.
+Live GBFS data is fetched for the public station experience; it is not currently persisted as periodic `realtime_metrics` snapshots. Missing live values are shown as unavailable, not inferred from historical trip data.
 
 ### Objectives
 
@@ -46,17 +45,23 @@ The current system operates on historical Citi Bike data. It does not consume a 
 - Execute the three agents sequentially through LangGraph.
 - Decouple workflow requests and execution-event reporting through Kafka.
 - Preserve agent lifecycle, input range, records processed, summaries, and errors in PostgreSQL.
+- Queue individual agent stages or a full workflow from the authenticated dashboard.
+- Browse current Citi Bike stations on a public map and directory.
+- Review operational metrics, anomalies, recommendations, routes, and service health by role.
+- Generate manager-approved redistribution routes for active trucks.
 
 ### Stakeholders and capabilities
 
-The primary stakeholders are course evaluators, operators reviewing redistribution suggestions, developers, and analysts. The implemented system can:
+The primary stakeholders are course evaluators, public riders, operators, drivers, developers, and analysts. The implemented system can:
 
-- Show station-level historical pickup and return counts.
+- Show public station locations and current GBFS availability, with historical IDs mapped only when a unique name-and-coordinate match is found.
+- Show station-level historical pickup and return counts separately from current availability.
 - Estimate expected station demand from earlier comparable observations.
 - Flag statistically unusual station-hours.
 - Suggest a limited number of pending redistribution actions.
-- Record and inspect agent failures and successful executions.
+- Record and inspect agent-run and queued-execution outcomes.
 - Publish workflow progress as Kafka events.
+- Review and approve recommendations, generate routes, and let drivers view assigned stops.
 
 ### Why a distributed multi-agent design
 
@@ -74,26 +79,28 @@ LangGraph maintains workflow state and node transitions. Kafka receives pipeline
 
 | Technology | Role in BikeFlow |
 |---|---|
-| Python 3.11 | Agent logic, Spark entry points, database access, Kafka integration, and LangGraph workflow |
+| Python 3.11 | Agents, API, dashboard, Spark entry points, database access, and Kafka integration |
 | Apache Spark 4.3 / PySpark | Extracts and cleans trip CSV data, creates events and station-hour aggregates, and writes Parquet |
 | Apache Kafka 4.4.0 | Carries pipeline requests and workflow/agent event messages |
 | confluent-kafka | Python Kafka producer and consumer implementation |
-| PostgreSQL 16 | Stores stations, hourly metrics, anomalies, recommendations, processing runs, and agent runs |
+| PostgreSQL 16 | Stores historical analytics, users/roles, trucks/drivers, routes, recommendations, and execution records |
 | psycopg2-binary | PostgreSQL connections and parameterized SQL |
 | PyArrow | Reads and batches Spark Parquet output for database loading |
 | LangGraph | Defines the sequential Demand -> Anomaly -> Recommendation workflow and shared state |
 | LangChain / LangSmith | Not used directly by the implemented application workflow; LangGraph is the orchestration dependency |
 | python-dotenv | Loads `.env` configuration for host-side and containerized Python processes |
-| Docker / Docker Compose | Runs PostgreSQL, Kafka, Spark preprocessing, and the workflow worker |
-| Streamlit | Dependency and [dashboard/app.py](dashboard/app.py) placeholder are present, but no Streamlit application is implemented |
-| FastAPI | Dependency is present in the local environment lock file, but [api/main.py](api/main.py) is empty |
-| pytest | Test framework declared in the full local environment; no complete pytest integration suite is present |
+| FastAPI | Public station catalog, authentication, operational APIs, and health endpoints |
+| Streamlit | Public map/station directory and role-aware operations dashboard |
+| Docker / Docker Compose | Runs PostgreSQL, Kafka, the API, dashboard, worker, and optional Spark preprocessing |
+| pytest | Focused tests for mapping, timestamps, route planning, agents, and coordinator configuration |
 
 There is no standalone LangChain chain, tool, prompt chain, or LLM integration in the application code.
 
 ---
 
 ## 3. Repository Structure
+
+Selected files and directories:
 
 ```text
 BikeFlow/
@@ -115,12 +122,15 @@ BikeFlow/
 │   ├── submit.py
 │   └── worker.py
 ├── kafka/
+│   ├── topics.py
 │   ├── events.py
 │   └── read_events.py
 ├── database/
 │   ├── connection.py
 │   ├── repository.py
 │   ├── schema.sql
+│   ├── migrations.sql
+│   ├── seed_demo_data.py
 │   └── recommendation_schema_check.sql
 ├── ingestion/
 │   ├── preprocess.py
@@ -128,24 +138,38 @@ BikeFlow/
 │   ├── validate_data.py
 │   └── validate_processed.py
 ├── api/
-│   └── main.py              # Empty
+│   ├── main.py
+│   ├── route_planner.py
+│   └── routers/
 ├── dashboard/
-│   └── app.py               # Empty
+│   ├── app.py
+│   └── pages/
+├── utils/
+│   └── station_mapping.py
 ├── docs/
-│   ├── architecture.md
-│   └── demo_plan.md
+│   ├── FULL_PROJECT_AUDIT.md
+│   └── FINAL_DASHBOARD_AND_WORKFLOW_VERIFICATION.md
 ├── tests/
-│   └── test_recommendation.py
+│   ├── test_realtime_api_client.py
+│   ├── test_route_planner.py
+│   ├── test_station_mapping.py
+│   └── ...
 ├── data/
 │   ├── raw/
 │   ├── extracted/
 │   └── processed/
+├── .streamlit/
+│   └── config.toml
 ├── .env.example
 ├── Dockerfile
 ├── Dockerfile.agent
+├── Dockerfile.api
+├── Dockerfile.dashboard
 ├── compose.yaml
 ├── requirements.txt
 ├── requirements-agent.txt
+├── requirements-services.txt
+├── requirements-dashboard.txt
 └── requirements-docker.txt
 ```
 
@@ -164,6 +188,11 @@ BikeFlow/
 | [coordinator/submit.py](coordinator/submit.py) | Publishes a pipeline request to Kafka |
 | [kafka/events.py](kafka/events.py) | Publishes stage and pipeline event messages |
 | [kafka/read_events.py](kafka/read_events.py) | Reads workflow events for manual inspection |
+| [api/routers/station_catalog.py](api/routers/station_catalog.py) | Batches, filters, and maps the current GBFS station feed |
+| [api/routers/agent_executions.py](api/routers/agent_executions.py) | Queues and reports role-protected agent executions |
+| [api/route_planner.py](api/route_planner.py) | Builds capacity-checked routes from approved recommendations |
+| [dashboard/app.py](dashboard/app.py) | Role-aware public, manager, and driver navigation |
+| [utils/station_mapping.py](utils/station_mapping.py) | Conservatively matches live GBFS and historical station IDs |
 
 ---
 
@@ -192,9 +221,15 @@ flowchart LR
     RECOMMEND <--> PG
     WORKER --> EVENTS["Kafka agent-events topic"]
     EVENTS --> MONITOR["Event reader / operator"]
+
+    GBFS["Citi Bike GBFS"] --> API["FastAPI"]
+    API --> DASH["Streamlit dashboard"]
+    DASH --> API
+    API --> EXEC["agent_executions table"]
+    API --> REQ
 ```
 
-[api/main.py](api/main.py) and [dashboard/app.py](dashboard/app.py) are empty placeholders. They are not currently part of an implemented runtime data flow.
+Public station requests use the GBFS feed through the API. Manager/admin operations and driver route views use authenticated API endpoints. Dashboard agent requests are persisted as `agent_executions`, dispatched through Kafka, and claimed by the coordinator worker. Historical station metrics and live station availability remain separate data sources.
 
 ### Execution sequence
 
@@ -478,15 +513,20 @@ The worker:
 - Commits failed requests after publishing `pipeline.failed`, to avoid endless replay.
 - Ignores unsupported event types after committing their offsets.
 
-Published event types include:
+Pipeline events include:
 
 - `agent.completed` for Demand, Anomaly, and Recommendation.
 - `pipeline.completed`.
 - `pipeline.failed`.
+- `agent_execution.completed` and `agent_execution.failed` for dashboard-triggered work.
+
+The separate request topic carries `agent_execution.requested` messages.
 
 Event publication is best-effort. PostgreSQL `agent_runs` rows remain authoritative; event delivery failure is logged and does not replace committed database stage outcomes.
 
 Kafka provides asynchronous decoupling and event transport. LangGraph provides workflow state and execution control. These responsibilities are separate.
+
+The authenticated agent-execution API records queued/running/completed/failed status in `agent_executions`, then publishes a request to Kafka. The worker claims queued records idempotently and supports individual demand, anomaly, and recommendation stages or the complete workflow. Manager/admin access is required. Do not trigger a real execution casually: agents write results to PostgreSQL.
 
 ---
 
@@ -503,6 +543,9 @@ erDiagram
     STATION_HOURLY_METRICS ||--o{ RECOMMENDATIONS : source_metric
     STATION_HOURLY_METRICS ||--o{ RECOMMENDATIONS : target_metric
     AGENT_RUNS ||--o{ RECOMMENDATIONS : tracks
+    USERS ||--o{ AGENT_EXECUTIONS : requests
+    TRUCKS ||--o{ TRUCK_ROUTES : assigned
+    TRUCK_ROUTES ||--o{ ROUTE_STOPS : contains
 ```
 
 ### Tables
@@ -515,6 +558,11 @@ erDiagram
 | `recommendations` | Pending or resolved redistribution suggestions | Identity `recommendation_id`; source/target station FKs and metric FKs |
 | `agent_runs` | Demand, anomaly, and recommendation lifecycle records | UUID primary key |
 | `processing_runs` | Spark or other processing component lifecycle records | UUID primary key |
+| `users`, `roles` | Authentication identities and role assignments | `users.role_id` references `roles` |
+| `trucks`, `drivers` | Vehicle capacity and driver assignment | Driver profile links a user and optional truck |
+| `truck_routes`, `route_stops`, `route_execution_logs` | Generated routes and driver execution | Route stops reference historical stations |
+| `agent_executions` | Dashboard-triggered asynchronous agent work | UUID primary key; partial unique index prevents concurrent execution of the same type |
+| `realtime_metrics` | Optional persisted station snapshots | Schema exists; no periodic snapshot writer is currently deployed |
 
 ### `stations`
 
@@ -684,7 +732,9 @@ It includes LangGraph, psycopg2-binary, python-dotenv, and confluent-kafka.
 | `postgres` | PostgreSQL 16, host port 5433 to container port 5432, persistent named volume |
 | `kafka` | Apache Kafka 4.4.0 broker/controller, external host port 29092, internal port 9092 |
 | `spark-preprocess` | Profile `preprocess`; builds Spark image and mounts the repository at `/app` |
-| `workflow-worker` | Builds agent image and runs the long-lived Kafka/LangGraph worker |
+| `agents-worker` | Runs the long-lived Kafka/LangGraph coordinator worker |
+| `api-server` | FastAPI on host port 8080 |
+| `dashboard` | Streamlit on host port 8501; enabled with the `dashboard` profile |
 
 PostgreSQL uses the external Docker volume:
 
@@ -694,22 +744,21 @@ bikeflow_postgres_data
 
 Do not remove it during normal shutdown.
 
-The worker waits for healthy PostgreSQL and Kafka containers. PostgreSQL health uses `pg_isready`. Kafka health lists topics through the broker's internal listener.
+The API and worker wait for healthy PostgreSQL and Kafka containers. The dashboard waits for the healthy API. PostgreSQL health uses `pg_isready`; Kafka health lists topics through the broker's internal listener. Existing Compose orphan containers are not automatically removed by the commands below.
 
 ### Compose versus one-off execution
 
 ```powershell
-docker compose up -d
+docker compose --profile dashboard up -d
 ```
 
-Starts services normally. It is appropriate for the long-running `workflow-worker` and infrastructure services.
+Starts infrastructure, API, worker, and dashboard. Add `--profile preprocess` when running the optional Spark preprocessing service.
 
 ```powershell
 docker compose run --rm spark-preprocess
-docker compose run --rm workflow-worker python -m agents.demand.worker
 ```
 
-Runs a one-off service container and removes it afterward. Compose service overrides replace the default command.
+Runs a one-off preprocessing container and removes it afterward. Agent executions should normally be submitted through the authenticated API/dashboard so the execution status is tracked.
 
 ---
 
@@ -730,6 +779,9 @@ Runs a one-off service container and removes it afterward. Compose service overr
 | `KAFKA_COORDINATOR_GROUP` | Worker consumer group | `bikeflow-langgraph-coordinator` |
 | `APP_ENV` | Application environment label | `development` |
 | `LOG_LEVEL` | Python worker log level | `INFO` |
+| `JWT_SECRET` | Signs authentication tokens | Set a unique secret; replace the example value |
+| `JWT_EXPIRATION_HOURS` | Token lifetime | `24` |
+| `API_BASE_URL` | Dashboard-to-API URL | Compose sets `http://api-server:8080` |
 
 Compose sets host/container differences itself:
 
@@ -738,14 +790,13 @@ Compose sets host/container differences itself:
 - Host Kafka: `localhost:29092`.
 - Worker Kafka: `kafka:9092`.
 
-Use [.env.example](.env.example) as a template. Never commit a real `.env`.
+Use [.env.example](.env.example) as a template. Replace `POSTGRES_PASSWORD` and `JWT_SECRET` with local values before starting services. The template JWT key is not suitable for deployment. Never commit a real `.env`.
 
 ### Windows PowerShell setup
 
 ```powershell
 git clone https://github.com/jevin-sutariya/BikeFlow.git
 cd BikeFlow
-git switch features/agent-implementation
 
 Copy-Item .env.example .env
 notepad .env
@@ -767,33 +818,34 @@ APP_ENV=development
 LOG_LEVEL=INFO
 ```
 
-Create a host virtual environment:
+The example `.env` also contains the JWT and dashboard settings. Keep secrets local.
+
+Create the external PostgreSQL volume required by Compose, then build and start the application:
 
 ```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-The repository has separate full and container dependency files. Use `requirements-agent.txt` for agent-container dependencies and `requirements-docker.txt` for the Spark image.
-
-### Docker setup
-
-```powershell
-docker compose build
-docker compose up -d postgres kafka
+docker volume create bikeflow_postgres_data
+docker compose build api-server dashboard agents-worker
+docker compose --profile dashboard up -d
 docker compose ps
 ```
 
-Initialize or update the schema:
+Open the dashboard at `http://localhost:8501` and the API documentation at `http://localhost:8080/docs`. Public map/station views do not require a login. Manager and driver views require database-backed accounts.
+
+For a new, empty database only, apply the schema and phase migrations in order:
 
 ```powershell
 Get-Content database/schema.sql |
-  docker exec -i bikeflow-postgres psql -U postgres -d bikeflow
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+
+Get-Content database/migrations.sql |
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
-Run preprocessing:
+Do not use the bootstrap instructions to reset a populated database. Inspect the migration and current schema first. The Compose PostgreSQL volume is persistent; do not remove it during normal shutdown.
+
+The optional `database.seed_demo_data` script creates development-only demo accounts and trucks with fixed passwords. Use it only in a local demo environment; do not expose those accounts or use them in production.
+
+Run preprocessing only when the historical dataset needs to be loaded or rebuilt:
 
 ```powershell
 docker compose run --rm spark-preprocess
@@ -928,8 +980,8 @@ FROM station_hourly_metrics;
 **Solution:**
 
 ```powershell
-docker compose build --no-cache workflow-worker
-docker compose up -d --force-recreate workflow-worker
+docker compose build --no-cache agents-worker
+docker compose up -d --force-recreate agents-worker
 ```
 
 A normal image rebuild after source changes is:
@@ -961,13 +1013,38 @@ LIMIT 1;
 
 ## 12. Execution Commands and Examples
 
-### Start infrastructure
+### Start the application
 
 ```powershell
-docker compose up -d postgres kafka
+docker compose --profile dashboard up -d
 docker compose ps
-docker compose logs --tail=100 postgres kafka
 ```
+
+The dashboard is available at `http://localhost:8501`; FastAPI documentation is at `http://localhost:8080/docs`. Public station endpoints do not require authentication. Operational endpoints require an authorized role.
+
+### Check the public station catalog
+
+```powershell
+Invoke-RestMethod "http://localhost:8080/api/v1/stations/map?limit=10"
+```
+
+The response is paginated. Missing live values remain unavailable; historical trip metrics are never substituted.
+
+### Submit an agent execution
+
+Obtain a JWT by logging in with a provisioned account at `/api/v1/auth/login`. Manager/admin users can submit an individual stage or the complete workflow. This operation writes execution results to PostgreSQL; do not use it as a harmless connectivity check.
+
+```powershell
+$body = @{ execution_type = "workflow" } | ConvertTo-Json
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://localhost:8080/api/v1/agent-executions/" `
+  -Headers @{ Authorization = "Bearer <JWT>" } `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+Supported `execution_type` values are `demand`, `anomaly`, `recommendation`, and `workflow`. Check execution history at `/api/v1/agent-executions/` using the same authorization header.
 
 ### Run demand agent
 
@@ -981,7 +1058,7 @@ python -m agents.demand.worker
 Inside Compose:
 
 ```powershell
-docker compose run --rm workflow-worker python -m agents.demand.worker
+docker compose run --rm agents-worker python -m agents.demand.worker
 ```
 
 ### Run anomaly agent
@@ -993,7 +1070,7 @@ python -m agents.anomaly.worker
 Or:
 
 ```powershell
-docker compose run --rm workflow-worker python -m agents.anomaly.worker
+docker compose run --rm agents-worker python -m agents.anomaly.worker
 ```
 
 ### Run recommendation agent
@@ -1005,14 +1082,14 @@ python -m agents.recommendation.worker
 Or:
 
 ```powershell
-docker compose run --rm workflow-worker python -m agents.recommendation.worker
+docker compose run --rm agents-worker python -m agents.recommendation.worker
 ```
 
 ### Start Kafka/LangGraph worker
 
 ```powershell
-docker compose up -d workflow-worker
-docker compose logs -f workflow-worker
+docker compose up -d agents-worker
+docker compose logs -f agents-worker
 ```
 
 ### Submit full pipeline
@@ -1026,7 +1103,7 @@ python -m coordinator.submit --pipeline-id demo-001
 Inside Compose:
 
 ```powershell
-docker compose run --rm workflow-worker python -m coordinator.submit --pipeline-id demo-001
+docker compose run --rm agents-worker python -m coordinator.submit --pipeline-id demo-001
 ```
 
 ### Monitor Kafka events
@@ -1040,14 +1117,14 @@ python -m kafka.read_events --timeout 60 --from-beginning
 Inside Compose:
 
 ```powershell
-docker compose run --rm workflow-worker python -m kafka.read_events --timeout 60 --from-beginning
+docker compose run --rm agents-worker python -m kafka.read_events --timeout 60 --from-beginning
 ```
 
 ### View workflow logs
 
 ```powershell
-docker compose logs -f workflow-worker
-docker compose logs --tail=200 workflow-worker
+docker compose logs -f agents-worker
+docker compose logs --tail=200 agents-worker
 docker compose ps
 ```
 
@@ -1121,98 +1198,39 @@ Do not use `docker compose down -v` as a normal shutdown command.
 
 ## 13. Current Implementation Status
 
-The live database was checked on December 4, 2026. Counts are point-in-time evidence and can change with further runs.
+The following status was verified on December 9, 2026. Database counts are point-in-time evidence and may change after agent executions.
 
-| Status | Feature | Evidence |
+| Area | Status | Notes |
 |---|---|---|
-| Completed | Historical CSV/Spark preprocessing | Parquet trips, events, hourly metrics, and stations |
-| Completed | PostgreSQL schema | Six implementation tables and indexes |
-| Completed | Explicit New York Spark timezone | `preprocess.py` session configuration |
-| Completed | Naive Parquet timestamp attachment | `database/repository.py` uses `America/New_York` |
-| Completed | Station-hour backfill in live database | 1,749,869 metric rows verified |
-| Completed | Demand Agent | 544,642 baseline records in the latest recorded run |
-| Completed | Anomaly Agent | 145,552 anomalies in a recorded execution |
-| Completed | Recommendation Agent | 50 pending recommendations verified |
-| Completed | LangGraph sequential graph | Demand -> Anomaly -> Recommendation -> complete |
-| Completed | Kafka request worker | Kafka request and event integration |
-| Completed | Kafka event reader | Temporary unique inspector consumer group |
-| Completed | Agent run tracking | Demand, anomaly, and recommendation lifecycle rows |
-| Partially implemented | Missing-hour preprocessing | Backfill exists in database state, but Spark output does not generate zero-hour rows |
-| Partially implemented | Dashboard | Directory/file placeholder is present; no UI |
-| Partially implemented | API | Directory/file placeholder is present; no routes |
-| Partially implemented | Automated tests | One recommendation unit-test file |
-| Partially implemented | Kafka failure handling | Worker commits failed requests and publishes failure events, but has no retry/DLQ system |
-| Planned | Live station inventory | Not present in source data |
-| Planned | Real-time Citi Bike ingestion | Not implemented |
-| Planned | Recommendation acceptance/completion workflow | Status values exist, but UI/process automation does not |
-| Planned | Monitoring and operational dashboards | Not implemented |
+| Historical data pipeline and agents | Implemented | Spark preprocessing, PostgreSQL persistence, demand baselines, anomaly detection, and recommendations |
+| LangGraph and Kafka | Implemented | Request/event topics; worker runs individual stages or the complete workflow |
+| Public station experience | Implemented | Live GBFS map and paginated station directory, separate from historical metrics |
+| API and authentication | Implemented | Public station endpoints; role-protected operational endpoints |
+| Operations and driver dashboard | Implemented | Overview, anomalies, recommendations, routes, agent execution, service health, and driver route views |
+| Route generation | Implemented; not exercised in this verification | Requires accepted recommendations, an active truck, and a manager-selected starting station |
+| Real-time snapshot persistence | Not implemented | `realtime_metrics` exists, but no periodic GBFS snapshot writer is running |
+| Kafka retry/dead-letter queue | Not implemented | Failed request messages are logged and committed to prevent endless replay |
+| Zero-activity-hour preprocessing | Partially implemented | Historical database contains backfilled rows; Spark preprocessing does not generate all missing station-hours itself |
 
-### Implementation-status table
+### Point-in-time database and feed evidence
 
-| Feature | Completed | Partially Implemented | Planned |
-|---|---:|---:|---:|
-| Data preprocessing | Yes |  |  |
-| PostgreSQL persistence | Yes |  |  |
-| Demand Agent | Yes |  |  |
-| Anomaly Agent | Yes |  |  |
-| Recommendation Agent | Yes |  |  |
-| LangGraph workflow | Yes |  |  |
-| Kafka integration | Yes |  |  |
-| Zero-hour generation |  | Yes |  |
-| API |  |  | Yes |
-| Dashboard |  |  | Yes |
-| Automated tests |  | Yes |  |
-| Live inventory |  |  | Yes |
-| Retry/DLQ |  |  | Yes |
+The read-only inventory found 2,474 historical stations, 1,749,869 hourly metrics, 582,208 anomaly rows, 50 pending recommendations, and 17 agent runs. At verification there were 0 routes, 0 `agent_executions`, and 0 persisted realtime snapshots. The public GBFS endpoint returned 2,520 stations, displayed in pages of 250.
 
-### Recorded execution examples
-
-These are historical run evidence, not guaranteed live totals:
-
-| Item | Recorded/latest evidence |
-|---|---:|
-| Stations | 2,474 |
-| Complete station-hour metrics | 1,749,869 |
-| Demand baselines | 544,642 |
-| Anomaly run eligible metrics | 544,642 |
-| Anomalies in a recorded run | 145,552 |
-| Recorded recommendation run | 50 |
-| Recommendation priority distribution | 5 high and 45 medium |
-
-Live checks may show a larger cumulative anomaly count because repeated anomaly runs insert more historical rows. Live recommendation count was 50 pending rows at verification.
+The GBFS-to-history mapping uses a unique normalized-name match and coordinates within 25 m. At the observed feed snapshot, 2,450 IDs mapped uniquely, 2 were ambiguous, and 22 had no match; uncertain stations remain unmapped.
 
 ---
 
 ## 14. Testing and Validation
 
-### Existing automated test
-
-[tests/test_recommendation.py](tests/test_recommendation.py) contains pure unit tests for:
-
-- Haversine distance from a point to itself.
-- High/medium/low priority bands.
-- Candidate classification for surplus and deficit stations.
-- Selection of a nearby source/target pair and suggested bike count.
-
-The following files currently contain no implemented test code:
-
-- [tests/test_agents.py](tests/test_agents.py)
-- [tests/test_database.py](tests/test_database.py)
-- [tests/test_kafka.py](tests/test_kafka.py)
-
-Run recommendation unit tests from the repository root:
+Run the focused station, route-planner, and coordinator regression tests from the repository root:
 
 ```powershell
-python -m unittest tests/test_recommendation.py
+python -m pytest tests/test_realtime_api_client.py tests/test_station_mapping.py tests/test_route_planner.py tests/test_coordinator_config.py -q
 ```
 
-Or:
+These tests cover invalid GBFS timestamp fallback, conservative station matching, route-planning constraints, and coordinator configuration. The verified command completed with 8 passing tests.
 
-```powershell
-python -m pytest tests/test_recommendation.py
-```
-
-Do not claim complete integration coverage. The existing test does not start Kafka, execute PostgreSQL, invoke LangGraph, or run Spark preprocessing.
+This focused suite is not a full integration test. Docker startup, public API behavior, anonymous 401 responses, Kafka topic/consumer status, and desktop rendering were checked separately. See [docs/FINAL_DASHBOARD_AND_WORKFLOW_VERIFICATION.md](docs/FINAL_DASHBOARD_AND_WORKFLOW_VERIFICATION.md) for the evidence and limitations.
 
 ### SQL validation
 
@@ -1223,7 +1241,10 @@ SELECT
     (SELECT COUNT(*) FROM station_hourly_metrics) AS metrics,
     (SELECT COUNT(*) FROM station_anomalies) AS anomalies,
     (SELECT COUNT(*) FROM recommendations) AS recommendations,
-    (SELECT COUNT(*) FROM agent_runs) AS agent_runs;
+    (SELECT COUNT(*) FROM agent_runs) AS agent_runs,
+    (SELECT COUNT(*) FROM agent_executions) AS agent_executions,
+    (SELECT COUNT(*) FROM truck_routes) AS routes,
+    (SELECT COUNT(*) FROM realtime_metrics) AS realtime_snapshots;
 
 -- Recent completed executions
 SELECT agent_name, status, records_processed, started_at, completed_at
@@ -1251,12 +1272,13 @@ GROUP BY priority, status
 ORDER BY priority;
 ```
 
-### Docker health
+### Docker and API health
 
 ```powershell
 docker compose ps
-docker compose logs --tail=100 postgres kafka workflow-worker
-docker exec bikeflow-postgres pg_isready -U postgres -d bikeflow
+docker compose logs --tail=100 postgres kafka api-server dashboard agents-worker
+Invoke-RestMethod http://localhost:8080/health
+Invoke-WebRequest -UseBasicParsing http://localhost:8501/_stcore/health
 ```
 
 ### Kafka event validation
@@ -1279,34 +1301,30 @@ Successful pipeline execution should show `agent.completed` events for each stag
 - Three deterministic agents provide modular responsibilities without requiring an LLM.
 - LangGraph provides explicit workflow state and node sequencing.
 - Kafka provides asynchronous pipeline requests and telemetry decoupling.
+- Public GBFS availability is kept distinct from historical demand metrics.
+- Dashboard-triggered executions have their own persisted lifecycle in `agent_executions`.
 - Docker provides reproducible infrastructure and service networking.
 
 ### Limitations
 
-- The dataset is historical, not live.
-- No station inventory snapshot confirms currently available bikes.
+- GBFS is fetched for public station views, but no periodic realtime inventory snapshots are persisted.
+- Some GBFS stations report unavailable or invalid station-level timestamps; the API uses the feed timestamp fallback and keeps unavailable counts as `N/A`.
+- Ambiguous and unmatched historical/GBFS station IDs remain unmapped.
 - Recommendation quantities are heuristic transfer suggestions.
+- Route generation is a straight-line heuristic, not road routing or an optimal vehicle-routing solver; the return leg is not included in the estimate.
 - Missing-hour records must be repeatably addressed during preprocessing or by an explicit backfill.
 - Anomaly thresholds are practical defaults requiring operational evaluation.
 - Repeated anomaly runs can create cumulative anomaly history.
-- There is no duplicate recommendation status workflow in a UI.
+- Manager/driver dashboard workflows require provisioned accounts; the optional demo seed script contains fixed development passwords and must not be used in production.
 - Kafka event delivery is best-effort; PostgreSQL remains authoritative.
 - The implementation does not claim exactly-once Kafka delivery or distributed transactions.
 - It has no Kafka retry/DLQ implementation.
-- API and dashboard components are not implemented.
-- Test coverage is limited to pure recommendation calculations.
 
 ---
 
 ## 16. Git and Branch Information
 
-The current branch is:
-
-```text
-features/agent-implementation
-```
-
-This branch contains Demand, Anomaly, Recommendation, LangGraph, Kafka, Docker, and database agent implementation work.
+Branch names depend on the checkout. Use `git branch --show-current` to see the active branch.
 
 ### Common commands
 
@@ -1322,8 +1340,8 @@ Create a commit:
 ```powershell
 git add README.md
 git diff --cached
-git commit -m "Document BikeFlow agent implementation"
-git push origin features/agent-implementation
+git commit -m "Update BikeFlow project documentation"
+git push
 ```
 
 Do not stage `.env`, raw data, extracted CSV files, processed Parquet data, virtual environments, or cache directories. Commit only source and documentation changes.
