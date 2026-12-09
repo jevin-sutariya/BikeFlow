@@ -16,17 +16,15 @@ from kafka.errors import TopicAlreadyExistsError
 load_dotenv()
 
 # Reads the Kafka broker address
-BOOTSTRAP_SERVERS = os.getenv(
-    "KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:29092"
-)
+BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:29092")
 
 # Defines the workflow communication topics
-REQUEST_TOPIC = os.getenv(
-    "KAFKA_REQUEST_TOPIC", "bikeflow.pipeline.requests"
-)
+REQUEST_TOPIC = os.getenv("KAFKA_REQUEST_TOPIC", "bikeflow.pipeline.requests")
 
-EVENT_TOPIC = os.getenv(
-    "KAFKA_EVENT_TOPIC", "bikeflow.agent.events"
+EVENT_TOPIC = os.getenv("KAFKA_EVENT_TOPIC", "bikeflow.agent.events")
+
+RECOMMENDATION_TOPIC = os.getenv(
+    "KAFKA_RECOMMENDATION_TOPIC", "bikeflow.recommendations"
 )
 
 # Defines the development testing topics
@@ -44,7 +42,7 @@ def create_topics():
     admin_client = KafkaAdminClient(
         bootstrap_servers=BOOTSTRAP_SERVERS,
         client_id="bikeflow-admin",
-        request_timeout_ms=15000
+        request_timeout_ms=15000,
     )
 
     try:
@@ -55,9 +53,10 @@ def create_topics():
         topic_names = [
             REQUEST_TOPIC,
             EVENT_TOPIC,
+            RECOMMENDATION_TOPIC,
             TEST_DEMAND_TOPIC,
             TEST_ANOMALY_TOPIC,
-            TEST_RECOMMENDATION_TOPIC
+            TEST_RECOMMENDATION_TOPIC,
         ]
 
         for topic_name in topic_names:
@@ -70,15 +69,12 @@ def create_topics():
             topic = NewTopic(
                 name=topic_name,
                 num_partitions=NUM_PARTITIONS,
-                replication_factor=REPLICATION_FACTOR
+                replication_factor=REPLICATION_FACTOR,
             )
 
             try:
                 # Creates the required topic
-                admin_client.create_topics(
-                    new_topics=[topic],
-                    timeout_ms=10000
-                )
+                admin_client.create_topics(new_topics=[topic], timeout_ms=10000)
 
                 print(f"Created topic: {topic_name}")
 
