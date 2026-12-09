@@ -1,29 +1,60 @@
+"""BikeFlow Agent Event Publisher.
+
+Responsible for:
+1. Creating standardized agent and pipeline lifecycle events.
+2. Publishing events to the configured Kafka event topic.
+3. Using pipeline identifiers or agent run identifiers as message keys.
+4. Handling event publication failures.
+5. Managing the producer connection.
+"""
+
+import logging
+
 from kafka_integration.events import create_event
 from kafka_integration.producer import BikeFlowProducer
+from kafka_integration.topics import EVENT_TOPIC
+
+logger = logging.getLogger(__name__)
 
 
-def publish_agent_result(topic, event_type, result):
-    # Creates an event from the agent execution result
-    event = create_event(
-        event_type=event_type,
-        agent_name=result["agent_name"],
-        agent_run_id=result["agent_run_id"],
-        payload=result
-    )
+class KafkaEventPublisher:
 
-    # Establishes the producer connection
-    producer = BikeFlowProducer()
+    def __init__(self):
+        # Defines the lifecycle event topic
+        self.topic = EVENT_TOPIC
 
-    try:
-        # Publishes the agent execution result
-        metadata = producer.publish(
-            topic=topic,
-            message=event,
-            key=result["agent_run_id"]
-        )
+        # Establishes the producer connection
+        self.producer = BikeFlowProducer()
 
-        return metadata
+    def publish(self, event):
+        try:
+            # Creates a standardized lifecycle event
+            event_data = create_event(event)
 
-    finally:
-        # Closes the producer connection
-        producer.close()
+            # Determines the message partition key
+            key = str(
+                event_data.get("pipeline_id")
+                or event_data.get("agent_run_id")
+                or "bikeflow"
+            )
+
+            # Publishes the lifecycle event
+            self.producer.publish(
+                topic=self.topic,
+                message=event_data,
+                key=key
+            )
+
+            return True
+
+        except Exception:
+            # Records publication failures without interrupting agent execution
+            logger.exception(
+                "Could not publish BikeFlow Kafka event"
+            )
+
+            return False
+
+    def close(self):
+        # Flushes pending producer messages
+        self.producer.close()

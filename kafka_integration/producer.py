@@ -1,15 +1,21 @@
+"""BikeFlow Kafka Producer.
 
-import os
+Responsible for:
+1. Establishing a connection to the Kafka broker.
+2. Serializing messages and message keys.
+3. Publishing messages to the specified Kafka topics.
+4. Verifying message delivery through broker acknowledgements.
+5. Preventing duplicate messages caused by producer retries.
+6. Flushing pending messages before closing.
+"""
+
 import json
 
-from dotenv import load_dotenv
 from kafka import KafkaProducer
 
-load_dotenv()
-
-# Reads the Kafka broker address
-BOOTSTRAP_SERVERS = os.getenv(
-    "KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"
+from kafka_integration.topics import (
+    BOOTSTRAP_SERVERS,
+    TEST_DEMAND_TOPIC
 )
 
 
@@ -21,12 +27,16 @@ class BikeFlowProducer:
             bootstrap_servers=BOOTSTRAP_SERVERS,
             client_id="bikeflow-producer",
             acks="all",
-            retries=3
+            enable_idempotence=True,
+            request_timeout_ms=10000,
+            delivery_timeout_ms=15000
         )
 
     def publish(self, topic, message, key=None):
         # Serializes the message into bytes
-        serialized_message = json.dumps(message).encode("utf-8")
+        serialized_message = json.dumps(
+            message, default=str
+        ).encode("utf-8")
 
         # Serializes the message key into bytes
         serialized_key = (
@@ -35,13 +45,13 @@ class BikeFlowProducer:
 
         # Publishes the message to the specified topic
         future = self.producer.send(
-            topic,
+            topic=topic,
             value=serialized_message,
             key=serialized_key
         )
 
-        # Waits for the broker acknowledgement
-        metadata = future.get(timeout=10)
+        # Waits for delivery confirmation from the broker
+        metadata = future.get(timeout=20)
 
         # Displays the published message details
         print(
@@ -53,9 +63,13 @@ class BikeFlowProducer:
         return metadata
 
     def close(self):
-        # Flushes pending messages and closes the connection
-        self.producer.flush()
-        self.producer.close()
+        try:
+            # Flushes pending messages
+            self.producer.flush(timeout=5)
+
+        finally:
+            # Closes the Kafka producer connection
+            self.producer.close(timeout=5)
 
 
 if __name__ == "__main__":
@@ -73,7 +87,7 @@ if __name__ == "__main__":
     try:
         # Publishes the sample demand event
         producer.publish(
-            topic="bikeflow.demand",
+            topic=TEST_DEMAND_TOPIC,
             message=message,
             key=message["station_id"]
         )

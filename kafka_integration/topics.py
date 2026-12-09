@@ -1,3 +1,11 @@
+"""BikeFlow Kafka Topic Management.
+
+Responsible for:
+1. Defining Kafka topics for pipeline requests and agent events.
+2. Defining separate topics for development testing.
+3. Configuring topic partitions and replication factors.
+4. Creating required topics and checking their availability.
+"""
 
 import os
 
@@ -9,13 +17,17 @@ load_dotenv()
 
 # Reads the Kafka broker address
 BOOTSTRAP_SERVERS = os.getenv(
-    "KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"
+    "KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:29092"
 )
 
-# Defines the actual agent communication topics
-DEMAND_TOPIC = "bikeflow.agents.demand"
-ANOMALY_TOPIC = "bikeflow.agents.anomaly"
-RECOMMENDATION_TOPIC = "bikeflow.agents.recommendation"
+# Defines the workflow communication topics
+REQUEST_TOPIC = os.getenv(
+    "KAFKA_REQUEST_TOPIC", "bikeflow.pipeline.requests"
+)
+
+EVENT_TOPIC = os.getenv(
+    "KAFKA_EVENT_TOPIC", "bikeflow.agent.events"
+)
 
 # Defines the development testing topics
 TEST_DEMAND_TOPIC = "bikeflow.demand"
@@ -28,10 +40,11 @@ REPLICATION_FACTOR = 1
 
 
 def create_topics():
-    # Connects to the Kafka broker
+    # Establishes the Kafka admin connection
     admin_client = KafkaAdminClient(
         bootstrap_servers=BOOTSTRAP_SERVERS,
-        client_id="bikeflow-admin"
+        client_id="bikeflow-admin",
+        request_timeout_ms=15000
     )
 
     try:
@@ -40,13 +53,11 @@ def create_topics():
 
         # Defines the required topics
         topic_names = [
-            DEMAND_TOPIC,
-            ANOMALY_TOPIC,
-            RECOMMENDATION_TOPIC,
+            REQUEST_TOPIC,
+            EVENT_TOPIC,
             TEST_DEMAND_TOPIC,
             TEST_ANOMALY_TOPIC,
             TEST_RECOMMENDATION_TOPIC
-
         ]
 
         for topic_name in topic_names:
@@ -62,18 +73,23 @@ def create_topics():
                 replication_factor=REPLICATION_FACTOR
             )
 
-            # Creates the topic
             try:
+                # Creates the required topic
                 admin_client.create_topics(
-                    new_topics=[topic]
+                    new_topics=[topic],
+                    timeout_ms=10000
                 )
+
                 print(f"Created topic: {topic_name}")
 
             except TopicAlreadyExistsError:
+                # Handles topics created by another process
                 print(f"Topic already exists: {topic_name}")
 
+        print("All required Kafka topics are available.")
+
     finally:
-        # Closes the broker connection
+        # Closes the Kafka admin connection
         admin_client.close()
 
 

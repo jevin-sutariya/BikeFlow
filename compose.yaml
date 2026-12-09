@@ -1,0 +1,148 @@
+# All services managed here
+
+name: bikeflow
+
+services:
+
+  # PostgreSQL database
+  postgres:
+    image: postgres:16
+    container_name: bikeflow-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-bikeflow}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-bikeflow}
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+
+  # Spark data preprocessing
+  spark-preprocess:
+    profiles: ["preprocess"]
+
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: bikeflow-spark
+    working_dir: /app
+
+    volumes:
+      - .:/app
+
+    environment:
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+      SPARK_LOCAL_IP: 127.0.0.1
+
+    command: ["python", "ingestion/preprocess.py"]
+
+
+  # Kafka message broker
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: bikeflow-kafka
+    hostname: kafka
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:29092:29092"
+
+    environment:
+      # Configures Kafka in KRaft mode
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      # Configures internal and external broker communication
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+
+      # Configures broker and controller communication
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+
+      # Configures replication for internal Kafka topics
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      # Configures topic and consumer group behavior
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+      # Defines the persistent Kafka storage location
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+    # Persists Kafka messages and consumer offsets
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+
+    # Checks Kafka broker availability
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 25s
+
+
+  # LangGraph workflow coordinator
+  workflow-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+
+    restart: unless-stopped
+    working_dir: /app
+
+    env_file:
+      - .env
+
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_REQUEST_TOPIC: bikeflow.pipeline.requests
+      KAFKA_EVENT_TOPIC: bikeflow.agent.events
+      KAFKA_COORDINATOR_GROUP: bikeflow-langgraph-coordinator
+      KAFKA_MAX_POLL_INTERVAL_MS: "3600000"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+    # Creates required topics and starts the coordinator
+    command:
+      - sh
+      - -c
+      - python -m kafka_integration.topics && exec python -u -m coordinator.worker
+
+
+volumes:
+  postgres_data:
+    external: true
+    name: bikeflow_postgres_data
+
+  kafka_data:
+    name: bikeflow_kafka_workflow_data
