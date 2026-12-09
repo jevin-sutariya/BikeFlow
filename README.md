@@ -769,6 +769,7 @@ bikeflow_postgres_data
 Do not remove it during normal shutdown.
 
 The worker waits for healthy PostgreSQL and Kafka containers. PostgreSQL health uses `pg_isready`. Kafka health lists topics through the broker's internal listener.
+### 6.1 Python virtual environment
 
 The workflow worker initializes the required Kafka topics before starting the coordinator. The maximum consumer polling interval is configured to 60 minutes to support long-running agent workflows.
 
@@ -1257,6 +1258,47 @@ These are historical run evidence, not guaranteed live totals:
 | Recommendation priority distribution | 5 high and 45 medium |
 
 Live checks may show a larger cumulative anomaly count because repeated anomaly runs insert more historical rows. Live recommendation count was 50 pending rows at verification.
+| Download August 2026 Citi Bike archive | Done | Archive is in `data/raw/` |
+| Extract the six CSV files | Done | Files are in `data/extracted/` |
+| Run Spark preprocessing in Docker | Done | Linux-based Docker run avoided the earlier Windows Hadoop native-library issue |
+| Generate cleaned trips Parquet | Done | `data/processed/trips/` exists |
+| Generate pickup/return events Parquet | Done | `data/processed/events/` exists |
+| Generate hourly station metrics Parquet | Done | `data/processed/hourly_metrics/` exists |
+| Generate station reference Parquet | Done | `data/processed/stations/` exists |
+| Start PostgreSQL 16 Docker container | Done | Container name: `bikeflow-postgres` |
+| Confirm `bikeflow` database inside Docker | Done | Verified with `psql` inside the container |
+| Resolve Windows PostgreSQL 18 vs Docker PostgreSQL 16 port conflict | Verify | Change Docker host mapping to `5433:5432`; update `.env` to port `5433` |
+| Apply/verify six application tables | Done | Defined in `database/schema.sql`; check with `\dt` |
+| Connect Python repository to Docker PostgreSQL | Done | Previous attempt reached Windows PostgreSQL 18.6 on port 5432 |
+| Load station rows | Done | Run `python -m database.repository` after connection succeeds |
+| Load hourly metric rows | Done | Run `python -m database.repository` after connection succeeds |
+| Record actual PostgreSQL row counts | Done | Use the SQL count query in Section 6.9 |
+| Implement Kafka event replay / distributed messaging | Planned | Not yet confirmed implemented |
+| Implement and orchestrate the three agents | Planned | Not yet confirmed implemented |
+| Implement API and dashboard | Planned | Not yet confirmed implemented |
+
+### Database row-count record
+
+Fill in this table using the results of the all-table row-count query in Section 6.9 after the loader succeeds. No counts are entered here yet because they have not been verified.
+
+| PostgreSQL table | Verified row count | Date checked |
+|---|---:|---|
+| `stations` | Not yet verified | — |
+| `station_hourly_metrics` | Not yet verified | — |
+| `agent_runs` | Not yet verified | — |
+| `station_anomalies` | Not yet verified | — |
+| `recommendations` | Not yet verified | — |
+| `processing_runs` | Not yet verified | — |
+
+## 10. Known issues and notes
+
+- **Wrong PostgreSQL instance:** Windows has PostgreSQL 18.6 on port `5432`; Docker runs PostgreSQL 16. Use Docker host port `5433` and `.env` port `5433` for BikeFlow.
+- **Persistent password:** Updating `POSTGRES_PASSWORD` in the Compose file does not reset an existing database role password when the named volume has already been initialized. Keep the actual role password and `.env` synchronized.
+- **Windows Spark/Hadoop issue:** Earlier direct Windows Spark writes encountered Hadoop `NativeIO` / `winutils` problems. The project moved Spark preprocessing into Docker/Linux to avoid relying on Windows Hadoop native binaries.
+- **ZIP vs CSV:** Extract the ZIP archive first. Spark must read the extracted `.csv` files, not the `.zip` file.
+- **Spark output folders:** Parquet output paths are directories, not single `.parquet` files.
+- **No confirmed inventory:** Historical trip data does not directly provide live station bike availability.
+- **No destructive database reset:** Avoid `docker compose down -v` during normal development because it deletes the named database volume.
 
 ---
 
