@@ -3,6 +3,14 @@
 **Course:** Distributed Systems Design (DSD)  
 **Documentation verified:** December 9, 2026
 
+> **Audit warning:** The current agent pipeline has confirmed configuration,
+> SQL, and anomaly-schema incompatibilities. Do not run agents against valuable
+> data until these are corrected and verified in an isolated database. Existing
+> historical outputs do not prove the current pipeline works. See the
+> [infrastructure audit](docs/INFRASTRUCTURE_AUDIT_2026.md) for evidence,
+> monitoring limits, and outstanding work. Older completion reports describe
+> earlier milestones and must not be interpreted as current verification.
+
 BikeFlow combines historical NYC Citi Bike analysis with a public live station directory. Demand, anomaly, and recommendation agents are coordinated by LangGraph and Kafka, with PostgreSQL as the durable store. A FastAPI service exposes public station data and role-protected operations; a Streamlit dashboard provides public map/station views and authenticated manager and driver workflows.
 
 ## Table of Contents

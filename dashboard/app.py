@@ -87,6 +87,8 @@ def main() -> None:
     sections = list(PUBLIC_SECTIONS)
     if role in {"admin", "manager"}:
         sections.extend(MANAGER_SECTIONS)
+        if role == "admin":
+            sections.append("Distributed System / Infrastructure")
     elif role == "driver":
         sections.append("Routes")
     sections.append("Login / Logout")
@@ -117,6 +119,10 @@ def main() -> None:
             render_logout()
         else:
             render_login()
+    elif role == "admin" and selected == "Distributed System / Infrastructure":
+        from dashboard.pages.infrastructure import render
+
+        render()
     elif role in {"admin", "manager"} and selected in MANAGER_SECTIONS:
         from dashboard.pages import manager
 

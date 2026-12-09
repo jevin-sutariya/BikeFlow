@@ -143,8 +143,11 @@ def get_services_health(user: dict = Depends(require_role("admin", "manager"))):
 
         services["gbfs"] = ServiceStatus(
             name="Citi Bike GBFS",
-            status="ok",
-            details=f"Reachable. {len(stations)} stations available",
+            status="ok" if stations else "error",
+            details=(
+                f"Reachable. {len(stations)} stations available"
+                if stations else "Feed unavailable or returned no stations"
+            ),
             checked_at=datetime.utcnow(),
         )
     except Exception as e:

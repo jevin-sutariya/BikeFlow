@@ -537,7 +537,8 @@ class APIClient:
         try:
             response = requests.get(
                 f"{self.base_url}/api/v1/health/services",
-                timeout=self.timeout,
+                headers=self._get_headers(),
+                timeout=max(self.timeout, 75),
             )
 
             return self._handle_response(response)

@@ -168,20 +168,14 @@ class DemandAnalysisAgent:
 
                 # Process each group
                 for station_id, dow, hour, obs_count in groups:
-                    try:
-                        self._process_group(
-                            conn,
-                            station_id,
-                            dow,
-                            hour,
-                            obs_count,
-                            metrics,
-                        )
-                    except Exception as e:
-                        logger.error(
-                            f"Error processing {station_id}/{dow}/{hour}: {e}"
-                        )
-                        metrics["errors"].append(str(e))
+                    self._process_group(
+                        conn,
+                        station_id,
+                        dow,
+                        hour,
+                        obs_count,
+                        metrics,
+                    )
 
             logger.info(
                 f"Demand Agent complete: "
@@ -229,7 +223,7 @@ class DemandAnalysisAgent:
                   AND EXTRACT(HOUR FROM (bucket_start AT TIME ZONE %s))::INTEGER = %s
                 ORDER BY bucket_start
                 """,
-                (self.time_zone, self.time_zone, station_id, dow, hour),
+                (station_id, self.time_zone, dow, self.time_zone, hour),
             )
 
             rows = cur.fetchall()
