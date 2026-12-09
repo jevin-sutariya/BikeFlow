@@ -1,3 +1,5 @@
+# Spark / preprocessing image
+
 FROM python:3.11-slim-bookworm
 
 # Install Java 17

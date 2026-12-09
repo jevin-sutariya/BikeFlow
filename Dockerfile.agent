@@ -1,16 +1,28 @@
+# Defines the Python runtime environment
 FROM python:3.11-slim-bookworm
 
+# Configures Python execution behavior
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app
+    PYTHONDONTWRITEBYTECODE=1
 
+# Defines the application working directory
 WORKDIR /app
 
+# Installs agent and Kafka dependencies
 COPY requirements-agent.txt .
 
 RUN pip install --no-cache-dir -r requirements-agent.txt
 
+# Copies the application components
 COPY agents ./agents
 COPY coordinator ./coordinator
 COPY database ./database
 COPY kafka ./kafka
+COPY coordinator ./coordinator
+COPY kafka_integration ./kafka_integration
+COPY tests ./tests
+
+# Starts the LangGraph coordinator worker
+CMD ["python", "-u", "-m", "coordinator.worker"]

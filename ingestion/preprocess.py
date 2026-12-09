@@ -19,6 +19,7 @@ spark = (
     .master("local[*]")
     .config("spark.driver.host", "127.0.0.1")
     .config("spark.driver.bindAddress", "0.0.0.0")
+    .config("spark.sql.session.timeZone", "America/New_York")
     .getOrCreate()
 )
 
