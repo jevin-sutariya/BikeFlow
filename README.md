@@ -4,6 +4,7 @@
 **Current branch:** `features/agent-implementation`  
 **Documentation status:** December 4, 2026
 
+> **Project status (8 December 2026):** The PostgreSQL 16 Docker service and BikeFlow schema are working. FastAPI exposes read-only station and hourly-metric endpoints; a separate Streamlit container calls the API and provides date/station filters. Both services have been verified against PostgreSQL, but the station and hourly-metric tables currently contain zero rows, so the dashboard displays an empty-data message. The full agent workflow and Kafka coordination remain unimplemented.
 BikeFlow processes historical NYC Citi Bike trip data, calculates station-level demand baselines, identifies abnormal activity, and generates deterministic bicycle redistribution recommendations. Independent Python agents are coordinated by LangGraph, connected to an asynchronous Kafka request/event channel, and backed by PostgreSQL.
 
 ## Table of Contents
@@ -25,6 +26,7 @@ BikeFlow processes historical NYC Citi Bike trip data, calculates station-level 
 - [15. Architecture Decisions and Limitations](#15-architecture-decisions-and-limitations)
 - [16. Git and Branch Information](#16-git-and-branch-information)
 
+The current implementation includes a historical batch-processing pipeline, a read-only FastAPI service, and a Streamlit dashboard that reads results through the API. Kafka-based event replay and coordinated AI agents are later development stages; they should not be described as completed until implemented and tested.
 ---
 
 ## 1. Project Overview
@@ -583,6 +585,15 @@ erDiagram
 
 | Table | Purpose | Key / relationships |
 |---|---|---|
+| Python | Data pipeline, database loader, agent services | In use |
+| Apache Spark / PySpark | Clean and transform historical CSV data | Preprocessing completed for current dataset |
+| Parquet | Store cleaned trips, events, hourly metrics, and stations | Generated |
+| Docker / Docker Compose | Run Spark preprocessing and PostgreSQL | In use |
+| PostgreSQL 16 | Store station records, hourly metrics, and future agent results | Container and `bikeflow` database confirmed; loader connection fix pending |
+| Kafka | Distribute replayed station events between services | Planned / not yet confirmed implemented |
+| LangGraph | Coordinate the agent workflow | Planned / not yet confirmed implemented |
+| FastAPI | Read-only station and hourly-metric endpoints backed by PostgreSQL | Implemented and verified |
+| Streamlit | Dashboard with date/station filters and hourly activity chart | Implemented; database currently empty |
 | `stations` | Station identity and coordinates | `station_id TEXT PRIMARY KEY` |
 | `station_hourly_metrics` | Observed and forecast station-hour activity | Identity `metric_id`; FK `station_id`; unique `(station_id, bucket_start)` |
 | `station_anomalies` | One anomaly row per unusual metric/dimension | Identity `anomaly_id`; FKs to station, metric, and agent run |
@@ -1158,6 +1169,34 @@ GROUP BY anomaly_type
 ORDER BY anomaly_type;
 ```
 
+### 6.10 Run the minimal read-only API
+
+From the BikeFlow project root, start PostgreSQL and the API as separate containers in the same Compose project:
+
+```powershell
+docker compose -f .\docker-compose.db.yml -f .\docker-compose.api.yml up --build -d
+```
+
+Open the interactive API documentation at `http://localhost:8000/docs`. Try:
+
+- `GET /health` to check that the API process is responding.
+- `GET /stations?limit=10` to ask the API for up to ten stations from PostgreSQL.
+
+The API container connects to the database using the Compose service hostname `postgres` and container port `5432`. It exposes `GET /stations`, `GET /metrics/date-range`, and `GET /metrics?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD&station_id=...`. An empty `items` list means the query succeeded but no matching rows were found. The API uses the `postgres` database account for simplicity; a dedicated restricted read-only database role is a later hardening step.
+
+### 6.11 Run the Streamlit dashboard
+
+Start PostgreSQL, the API, and the dashboard as separate containers in one Compose project:
+
+```powershell
+docker compose -f .\docker-compose.db.yml -f .\docker-compose.api.yml -f .\docker-compose.dashboard.yml up --build -d
+```
+
+Open `http://localhost:8501`. The dashboard fetches available stations and date bounds from FastAPI, then calls the API for hourly metrics matching the selected date range and optional station. Inside the Compose network, it calls `http://api:8000`; it does not connect directly to PostgreSQL. The dashboard displays totals, an hourly pickups/returns chart, and the matching metric rows. The API caps each metrics response at 10,000 rows, so narrow the date range or select one station for larger datasets.
+
+The API is also published on host port `8000` for local testing and Swagger at `http://localhost:8000/docs`. PostgreSQL is published on host port `5433` for optional host-side database tools.
+
+### 6.12 Stop containers safely
 ### Count recommendations
 
 ```sql
@@ -1199,6 +1238,7 @@ The one-shot check prints the connected database/server and reads the row count 
 ```powershell
 docker compose stop
 docker compose -f docker-compose.spark.yml down
+docker compose -f .\docker-compose.db.yml -f .\docker-compose.api.yml -f .\docker-compose.dashboard.yml down
 docker compose -f .\docker-compose.db.yml -f .\docker-compose.agent.yml down
 ```
 
