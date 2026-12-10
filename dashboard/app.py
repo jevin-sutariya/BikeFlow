@@ -558,6 +558,223 @@ with kpi4:
 
 
 # ============================================================
+# REDISTRIBUTION RECOMMENDATIONS
+# ============================================================
+
+st.markdown(
+    '<div class="section-heading">Redistribution Recommendations</div>',
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    '<div class="section-caption">'
+    "The Recommendation Agent analyzes station demand and generates "
+    "suggestions for redistributing bikes between stations."
+    "</div>",
+    unsafe_allow_html=True,
+)
+
+if "show_recommendations" not in st.session_state:
+    st.session_state.show_recommendations = False
+button_color = "#82B8A5" if st.session_state.show_recommendations else "#6C9BD2"
+
+st.markdown(
+    f"""
+    <style>
+    div.st-key-view_recommendations button {{
+        background-color: {button_color} !important;
+        border-color: {button_color} !important;
+        color: #101824 !important;
+    }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+if st.button(
+    "View Calculated Recommendations",
+    key="view_recommendations",
+    type="primary",
+    use_container_width=False,
+):
+    st.session_state.show_recommendations = True
+    st.rerun()
+
+if not st.session_state.show_recommendations:
+    st.info(
+        "Click the button above to view the latest calculated "
+        "bike redistribution recommendations."
+    )
+
+# Fetch and display recommendations only after button click
+if st.session_state.show_recommendations:
+
+    try:
+        with st.spinner("Loading redistribution recommendations..."):
+            recommendation_response = get_api_data(
+                "/recommendations",
+                {"limit": 1000},
+            )
+
+        recommendations = recommendation_response["items"]
+        recommendation_frame = pd.DataFrame(recommendations)
+
+        if recommendation_frame.empty:
+            st.info("No redistribution recommendations are currently available.")
+
+        else:
+            # Overall recommendation counts
+            priority_counts = recommendation_frame["priority"].value_counts().to_dict()
+
+            total_recommendations = len(recommendation_frame)
+            critical_count = priority_counts.get("critical", 0)
+            high_count = priority_counts.get("high", 0)
+            medium_count = priority_counts.get("medium", 0)
+            low_count = priority_counts.get("low", 0)
+
+            rec_kpi1, rec_kpi2, rec_kpi3, rec_kpi4 = st.columns(4)
+
+            with rec_kpi1:
+                st.metric(
+                    "Total Recommendations",
+                    total_recommendations,
+                )
+
+            with rec_kpi2:
+                st.metric(
+                    "Critical Priority",
+                    critical_count,
+                )
+
+            with rec_kpi3:
+                st.metric(
+                    "High Priority",
+                    high_count,
+                )
+
+            with rec_kpi4:
+                st.metric(
+                    "Medium Priority",
+                    medium_count,
+                )
+
+            # Recommendation filters
+            st.markdown("**Filter Recommendations**")
+
+            filter_col1, filter_col2 = st.columns(2)
+
+            with filter_col1:
+                selected_priority = st.selectbox(
+                    "Priority",
+                    ["All priorities", "critical", "high", "medium", "low"],
+                    key="recommendation_priority_filter",
+                )
+
+            with filter_col2:
+                selected_status = st.selectbox(
+                    "Status",
+                    [
+                        "All statuses",
+                        "pending",
+                        "accepted",
+                        "rejected",
+                        "completed",
+                    ],
+                    key="recommendation_status_filter",
+                )
+
+            filtered_recommendations = recommendation_frame.copy()
+
+            if selected_priority != "All priorities":
+                filtered_recommendations = filtered_recommendations[
+                    filtered_recommendations["priority"] == selected_priority
+                ]
+
+            if selected_status != "All statuses":
+                filtered_recommendations = filtered_recommendations[
+                    filtered_recommendations["status"] == selected_status
+                ]
+
+            st.caption(
+                f"Showing {len(filtered_recommendations):,} of "
+                f"{total_recommendations:,} recommendations"
+            )
+
+            # Prepare recommendation table
+            if filtered_recommendations.empty:
+                st.info("No recommendations match the selected filters.")
+
+            else:
+                display_recommendations = filtered_recommendations[
+                    [
+                        "source_station_name",
+                        "source_station_id",
+                        "target_station_name",
+                        "target_station_id",
+                        "suggested_bike_count",
+                        "priority_score",
+                        "priority",
+                        "status",
+                        "explanation",
+                    ]
+                ].copy()
+
+                display_recommendations = display_recommendations.rename(
+                    columns={
+                        "source_station_name": "Source Station",
+                        "source_station_id": "Source ID",
+                        "target_station_name": "Target Station",
+                        "target_station_id": "Target ID",
+                        "suggested_bike_count": "Bikes to Move",
+                        "priority_score": "Priority Score",
+                        "priority": "Priority",
+                        "status": "Status",
+                        "explanation": "Explanation",
+                    }
+                )
+
+                display_recommendations["Source Station"] = display_recommendations[
+                    "Source Station"
+                ].fillna("Unknown")
+
+                display_recommendations["Target Station"] = display_recommendations[
+                    "Target Station"
+                ].fillna("Unknown")
+
+                with st.container(border=True):
+                    st.dataframe(
+                        display_recommendations,
+                        use_container_width=True,
+                        hide_index=True,
+                        height=420,
+                        column_config={
+                            "Bikes to Move": st.column_config.NumberColumn(
+                                format="%d",
+                            ),
+                            "Priority Score": st.column_config.NumberColumn(
+                                format="%.1f",
+                            ),
+                            "Explanation": st.column_config.TextColumn(
+                                width="large",
+                            ),
+                        },
+                    )
+
+                    st.download_button(
+                        "Download Recommendations CSV",
+                        data=display_recommendations.to_csv(index=False).encode(
+                            "utf-8"
+                        ),
+                        file_name="bikeflow_recommendations.csv",
+                        mime="text/csv",
+                        key="download_recommendations",
+                    )
+
+    except requests.RequestException as exc:
+        st.error(f"Unable to load recommendations: {exc}")
+
+
+# ============================================================
 # ACTIVITY CHART AND INSIGHTS
 # ============================================================
 

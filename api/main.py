@@ -13,7 +13,8 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 app = FastAPI(title="BikeFlow API", version="0.1.0")
 
-#Response structure
+
+# Response structure
 class Station(BaseModel):
     station_id: str
     station_name: Optional[str]
@@ -43,6 +44,26 @@ class HourlyMetricList(BaseModel):
 class MetricsDateRange(BaseModel):
     start_date: Optional[date]
     end_date: Optional[date]
+
+
+class Recommendation(BaseModel):
+    recommendation_id: int
+    source_station_id: str
+    source_station_name: Optional[str]
+    target_station_id: str
+    target_station_name: Optional[str]
+    priority_score: Optional[float]
+    priority: str
+    suggested_bike_count: Optional[int]
+    explanation: Optional[str]
+    evidence: Optional[dict]
+    status: str
+    created_at: Optional[datetime]
+
+
+class RecommendationList(BaseModel):
+    count: int
+    items: List[Recommendation]
 
 
 def fetch_rows(query: str, params: tuple = ()) -> list:
@@ -105,14 +126,12 @@ def list_stations(limit: int = Query(default=20, ge=1, le=10000)) -> StationList
 
 @app.get("/metrics/date-range", response_model=MetricsDateRange)
 def get_metrics_date_range() -> MetricsDateRange:
-    rows = fetch_rows(
-        """
+    rows = fetch_rows("""
         SELECT
             MIN(bucket_start AT TIME ZONE 'UTC')::date,
             MAX(bucket_start AT TIME ZONE 'UTC')::date
         FROM station_hourly_metrics
-        """
-    )
+        """)
     return MetricsDateRange(start_date=rows[0][0], end_date=rows[0][1])
 
 
@@ -172,3 +191,105 @@ def list_hourly_metrics(
         for row in rows
     ]
     return HourlyMetricList(count=len(metrics), items=metrics)
+
+
+@app.get("/recommendations", response_model=RecommendationList)
+def list_recommendations(
+    status: Optional[str] = None,
+    priority: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> RecommendationList:
+
+    # Validate filters
+    allowed_statuses = {"pending", "accepted", "rejected", "completed"}
+    allowed_priorities = {"low", "medium", "high", "critical"}
+
+    if status and status not in allowed_statuses:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid recommendation status",
+        )
+
+    if priority and priority not in allowed_priorities:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid recommendation priority",
+        )
+
+    # Always select recommendations from the latest completed run
+    rows = fetch_rows(
+        """
+        SELECT
+            r.recommendation_id,
+            r.source_station_id,
+            source.station_name,
+            r.target_station_id,
+            target.station_name,
+            r.priority_score,
+            r.priority,
+            r.suggested_bike_count,
+            r.explanation,
+            r.evidence,
+            r.status,
+            r.created_at
+        FROM recommendations AS r
+        JOIN agent_runs AS ar
+            ON r.agent_run_id = ar.agent_run_id
+        LEFT JOIN stations AS source
+            ON r.source_station_id = source.station_id
+        LEFT JOIN stations AS target
+            ON r.target_station_id = target.station_id
+        WHERE
+            ar.agent_name = 'recommendation'
+            AND ar.status = 'completed'
+            AND ar.agent_run_id = (
+                SELECT agent_run_id
+                FROM agent_runs
+                WHERE agent_name = 'recommendation'
+                  AND status = 'completed'
+                ORDER BY completed_at DESC
+                LIMIT 1
+            )
+            AND (%s IS NULL OR r.status = %s)
+            AND (%s IS NULL OR r.priority = %s)
+        ORDER BY
+            CASE r.priority
+                WHEN 'critical' THEN 1
+                WHEN 'high' THEN 2
+                WHEN 'medium' THEN 3
+                WHEN 'low' THEN 4
+            END,
+            r.priority_score DESC NULLS LAST
+        LIMIT %s
+        """,
+        (
+            status,
+            status,
+            priority,
+            priority,
+            limit,
+        ),
+    )
+
+    recommendations = [
+        Recommendation(
+            recommendation_id=row[0],
+            source_station_id=row[1],
+            source_station_name=row[2],
+            target_station_id=row[3],
+            target_station_name=row[4],
+            priority_score=row[5],
+            priority=row[6],
+            suggested_bike_count=row[7],
+            explanation=row[8],
+            evidence=row[9],
+            status=row[10],
+            created_at=row[11],
+        )
+        for row in rows
+    ]
+
+    return RecommendationList(
+        count=len(recommendations),
+        items=recommendations,
+    )
