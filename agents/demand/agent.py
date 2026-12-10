@@ -238,15 +238,7 @@ class DemandAnalysisAgent:
             pickup_counts = [float(row[2]) for row in rows]
             return_counts = [float(row[3]) for row in rows]
 
-            # Decide algorithm based on data availability
-            algorithm_to_use = self._select_algorithm(obs_count)
-            logger.debug(
-                f"Group {station_id}/{dow}/{hour}: "
-                f"{obs_count} observations, using {algorithm_to_use}"
-            )
-
-            # Get forecaster
-            forecaster = get_forecaster(algorithm_to_use, self.algorithm_config)
+            forecasters = {}
 
             # Create forecast context using FIRST observation time
             context = ForecastContext(
@@ -263,6 +255,14 @@ class DemandAnalysisAgent:
                 # Historical data is ONLY observations before this one
                 historical_pickups = pickup_counts[:i]
                 historical_returns = return_counts[:i]
+                algorithm_to_use = self._select_algorithm(
+                    i if self.algorithm_name == "auto" else obs_count
+                )
+                if algorithm_to_use not in forecasters:
+                    forecasters[algorithm_to_use] = get_forecaster(
+                        algorithm_to_use, self.algorithm_config
+                    )
+                forecaster = forecasters[algorithm_to_use]
 
                 # Can algorithm forecast?
                 can_forecast, reason = forecaster.can_forecast(
@@ -294,38 +294,26 @@ class DemandAnalysisAgent:
                         (
                             forecast_result.expected_pickups,
                             forecast_result.expected_returns,
-                            algorithm_to_use,
+                            "auto" if self.algorithm_name == "auto" else algorithm_to_use,
                             metric_ids[i],
                         ),
                     )
                     updates_applied += 1
+                    distribution = metrics["algorithm_distribution"]
+                    distribution[algorithm_to_use] = distribution.get(algorithm_to_use, 0) + 1
 
             metrics["records_updated"] += updates_applied
             metrics["records_processed"] = metrics["records_updated"]
 
-            # Track algorithm usage
-            if algorithm_to_use not in metrics["algorithm_distribution"]:
-                metrics["algorithm_distribution"][algorithm_to_use] = 0
-            metrics["algorithm_distribution"][algorithm_to_use] += updates_applied
-
     def _select_algorithm(self, observation_count: int) -> str:
-        """
-        Select appropriate forecasting algorithm based on data availability.
-
-        **Selection logic:**
-        - 0-2 observations: Wait for more data (return configured default)
-        - 3-10 observations: historical_mean (baseline)
-        - 11+ observations: Use configured algorithm
-        - fallback: Use configured default
-
-        Args:
-            observation_count: Number of previous observations available
-
-        Returns:
-            Algorithm name to use
-        """
-        # Return configured algorithm
-        # In Phase 4+, this could be more sophisticated
+        """Select from prior comparable observations, never future group size."""
+        if self.algorithm_name == "auto":
+            window = self.algorithm_config["window_days"]
+            if observation_count >= max(self.min_baseline_samples, 3 * window):
+                return "ewma"
+            if observation_count >= max(self.min_baseline_samples, window):
+                return "rolling_average"
+            return "historical_mean"
         return self.algorithm_name
 
     def to_summary(self, result: Dict[str, Any]) -> Dict[str, Any]:

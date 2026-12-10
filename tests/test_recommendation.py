@@ -70,6 +70,28 @@ class RecommendationAgentTests(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(selected[0]["suggested_bike_count"], 6)
 
+    def test_nearest_strategy_prefers_distance_over_weighted_priority(self):
+        agent = RecommendationAgent(max_distance_km=2.0)
+        source = {
+            "station_id": "S", "metric_id": 1, "latitude": 40.7,
+            "longitude": -73.99, "available_bikes": 10.0,
+            "severity_weight": 2, "flow_deviation": 10.0,
+        }
+        near = {
+            "station_id": "near", "metric_id": 2, "latitude": 40.701,
+            "longitude": -73.99, "needed_bikes": 2.0, "severity_weight": 2,
+        }
+        far = {
+            "station_id": "far", "metric_id": 3, "latitude": 40.705,
+            "longitude": -73.99, "needed_bikes": 10.0, "severity_weight": 4,
+        }
+        _, weighted = agent._rank_pairs([source], [near, far])
+        _, nearest = agent._rank_pairs(
+            [source], [near, far], strategy="nearest_surplus"
+        )
+        self.assertEqual(weighted[0]["target"]["station_id"], "far")
+        self.assertEqual(nearest[0]["target"]["station_id"], "near")
+
 
 if __name__ == "__main__":
     unittest.main()

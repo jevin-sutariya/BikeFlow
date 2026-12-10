@@ -623,6 +623,15 @@ if st.session_state.show_recommendations:
             st.info("No redistribution recommendations are currently available.")
 
         else:
+            if any(
+                (recommendation.get("evidence") or {}).get("signal_basis")
+                == "historical_flow_only"
+                for recommendation in recommendations
+            ):
+                st.warning(
+                    "Lower-confidence recommendations use historical flow only. "
+                    "Live bike and dock availability has not been verified."
+                )
             # Overall recommendation counts
             priority_counts = recommendation_frame["priority"].value_counts().to_dict()
 

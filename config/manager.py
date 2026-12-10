@@ -41,7 +41,7 @@ class DemandConfig:
     def validate(self) -> None:
         """Validate demand configuration parameters."""
         if self.forecasting_algorithm not in [
-            "historical_mean", "rolling_average", "ewma", "seasonal"
+            "historical_mean", "rolling_average", "ewma", "seasonal", "auto"
         ]:
             raise ConfigurationError(
                 f"Unknown forecasting_algorithm: {self.forecasting_algorithm}"
@@ -114,7 +114,7 @@ class RecommendationConfig:
     def validate(self) -> None:
         """Validate recommendation configuration parameters."""
         if self.recommendation_strategy not in [
-            "nearest_surplus", "priority_weighted"
+            "nearest_surplus", "priority_weighted", "auto"
         ]:
             raise ConfigurationError(
                 f"Unknown recommendation_strategy: "
@@ -332,6 +332,9 @@ class ConfigManager:
             raise ConfigurationError(f"ANOMALY_MIN_ABSOLUTE_DIFFERENCE must be a float: {e}")
 
         # Recommendation settings
+        self.recommendation.recommendation_strategy = os.getenv(
+            "RECOMMENDATION_STRATEGY", self.recommendation.recommendation_strategy
+        )
         try:
             self.recommendation.max_distance_km = float(
                 os.getenv("RECOMMENDATION_MAX_DISTANCE_KM",

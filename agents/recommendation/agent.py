@@ -34,6 +34,7 @@ class RecommendationAgent:
         min_bikes_to_move: int = 2,
         max_bikes_per_recommendation: int = 10,
         max_recommendations: int = 50,
+        strategy: str = "priority_weighted",
     ):
         if min_snapshot_stations < 2:
             raise ValueError("min_snapshot_stations must be at least 2")
@@ -49,6 +50,8 @@ class RecommendationAgent:
             )
         if max_recommendations < 1:
             raise ValueError("max_recommendations must be at least 1")
+        if strategy not in ("priority_weighted", "nearest_surplus", "auto"):
+            raise ValueError(f"Unknown recommendation strategy: {strategy}")
 
         self.time_zone = time_zone
         self.baseline_method = baseline_method
@@ -58,6 +61,7 @@ class RecommendationAgent:
         self.min_bikes_to_move = int(min_bikes_to_move)
         self.max_bikes_per_recommendation = int(max_bikes_per_recommendation)
         self.max_recommendations = int(max_recommendations)
+        self.strategy = strategy
 
     @staticmethod
     def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -254,7 +258,7 @@ class RecommendationAgent:
         columns = [description[0] for description in cur.description]
         return [dict(zip(columns, row)) for row in cur.fetchall()]
 
-    def _find_candidates(self, station_rows):
+    def _find_candidates(self, station_rows, *, require_anomaly=True):
         sources: list[dict[str, Any]] = []
         targets: list[dict[str, Any]] = []
 
@@ -278,7 +282,7 @@ class RecommendationAgent:
 
             if (
                 flow_deviation >= self.min_flow_pressure
-                and row["source_signal_count"] > 0
+                and (not require_anomaly or row["source_signal_count"] > 0)
             ):
                 sources.append({
                     **common,
@@ -288,7 +292,7 @@ class RecommendationAgent:
 
             elif (
                 flow_deviation <= -self.min_flow_pressure
-                and row["target_signal_count"] > 0
+                and (not require_anomaly or row["target_signal_count"] > 0)
             ):
                 targets.append({
                     **common,
@@ -298,7 +302,7 @@ class RecommendationAgent:
 
         return sources, targets
 
-    def _rank_pairs(self, sources, targets):
+    def _rank_pairs(self, sources, targets, *, strategy="priority_weighted"):
         pairs = []
         for source in sources:
             for target in targets:
@@ -354,13 +358,22 @@ class RecommendationAgent:
         # Highest-scoring transfer first; only one transfer per station in
         # each snapshot so the same observed surplus/deficit is not allocated
         # multiple times by this first version of the agent.
-        pairs.sort(
-            key=lambda pair: (
-                -pair["priority_score"],
-                -pair["suggested_bike_count"],
-                pair["distance_km"],
+        if strategy == "nearest_surplus":
+            pairs.sort(
+                key=lambda pair: (
+                    pair["distance_km"],
+                    -pair["priority_score"],
+                    -pair["suggested_bike_count"],
+                )
             )
-        )
+        else:
+            pairs.sort(
+                key=lambda pair: (
+                    -pair["priority_score"],
+                    -pair["suggested_bike_count"],
+                    pair["distance_km"],
+                )
+            )
         selected = []
         used_sources = set()
         used_targets = set()
@@ -413,7 +426,19 @@ class RecommendationAgent:
                 cur, snapshot_time, anomaly_run_id
             )
             sources, targets = self._find_candidates(station_rows)
-            all_pairs, selected_pairs = self._rank_pairs(sources, targets)
+            flow_only = self.strategy == "auto" and (not sources or not targets)
+            if flow_only:
+                sources, targets = self._find_candidates(
+                    station_rows, require_anomaly=False
+                )
+            selected_strategy = (
+                "nearest_surplus" if flow_only
+                else "priority_weighted" if self.strategy == "auto"
+                else self.strategy
+            )
+            all_pairs, selected_pairs = self._rank_pairs(
+                sources, targets, strategy=selected_strategy
+            )
 
             created = 0
             skipped_existing_pair = 0
@@ -441,6 +466,8 @@ class RecommendationAgent:
                     "snapshot_time_utc": snapshot_time.isoformat(),
                     "time_zone": self.time_zone,
                     "baseline_method": self.baseline_method,
+                    "selection_strategy": selected_strategy,
+                    "signal_basis": "historical_flow_only" if flow_only else "anomaly_and_flow",
                     "source": {
                         "station_id": source["station_id"],
                         "metric_id": source["metric_id"],
@@ -476,12 +503,20 @@ class RecommendationAgent:
                         "priority_score": pair["priority_score"],
                     },
                 }
-                explanation = (
-                    f"Move approximately {pair['suggested_bike_count']} bikes "
-                    f"from surplus station {source['station_id']} to deficit "
-                    f"station {target['station_id']} ({pair['distance_km']:.2f} km). "
+                signal_explanation = (
+                    "Lower-confidence historical-flow-only estimate; qualifying "
+                    "anomaly signals are missing on at least one side. Live bike "
+                    "and dock availability has not been verified."
+                    if flow_only else
                     "The source and target both have medium-or-higher anomaly "
                     "signals, and their observed net flows differ from historical expectations."
+                )
+                explanation = (
+                    f"{'Consider moving' if flow_only else 'Move approximately'} "
+                    f"{pair['suggested_bike_count']} bikes "
+                    f"from surplus station {source['station_id']} to deficit "
+                    f"station {target['station_id']} ({pair['distance_km']:.2f} km). "
+                    + signal_explanation
                 )
 
                 cur.execute(
@@ -525,6 +560,8 @@ class RecommendationAgent:
             "input_window_end": snapshot_time,
             "time_zone": self.time_zone,
             "baseline_method": self.baseline_method,
+            "selection_strategy": selected_strategy,
+            "signal_basis": "historical_flow_only" if flow_only else "anomaly_and_flow",
             "anomaly_run_id": str(anomaly_run_id),
             "stations_in_snapshot": len(station_rows),
             "source_candidates": len(sources),

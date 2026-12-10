@@ -10,6 +10,12 @@ COPY requirements-api.txt .
 
 RUN pip install --no-cache-dir -r requirements-api.txt
 
+# Copy application code
+COPY config/ ./config/
+COPY utils/ ./utils/
+COPY database/ ./database/
+COPY agents/ ./agents/
+COPY kafka/ ./kafka/
 COPY api ./api
 
 CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]

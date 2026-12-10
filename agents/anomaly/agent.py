@@ -22,6 +22,7 @@ Usage:
 
 from typing import Any, Dict, Optional, List
 from datetime import datetime
+from statistics import median
 from psycopg2.extras import Json
 
 from utils import get_logger
@@ -129,6 +130,7 @@ class AnomalyDetectionAgent:
             "anomalies_active": 0,
             "anomalies_escalated": 0,
             "anomalies_expired": 0,
+            "algorithm_distribution": {},
             "errors": [],
         }
 
@@ -137,7 +139,14 @@ class AnomalyDetectionAgent:
             lifecycle_manager = AnomalyLifecycleManager(conn, self.detector_config)
 
             # Get detector
-            detector = get_detector(self.detection_algorithm, self.detector_config)
+            names = (
+                ("relative_deviation", "z_score", "mad")
+                if self.detection_algorithm == "dynamic"
+                else (self.detection_algorithm,)
+            )
+            detectors = {
+                name: get_detector(name, self.detector_config) for name in names
+            }
 
             with conn.cursor() as cur:
                 # Get metrics with valid baselines
@@ -192,10 +201,15 @@ class AnomalyDetectionAgent:
                     hour,
                 ) in metrics_data:
 
+                    history = (
+                        self._load_history(conn, station_id, bucket_start, dow, hour)
+                        if self.detection_algorithm != "relative_deviation"
+                        else ([], [])
+                    )
                     self._process_metric(
                         conn,
                         lifecycle_manager,
-                        detector,
+                        detectors,
                         metric_id,
                         station_id,
                         bucket_start,
@@ -207,6 +221,7 @@ class AnomalyDetectionAgent:
                         hour,
                         agent_run_id,
                         metrics,
+                        history,
                     )
 
             # Cleanup expired anomalies
@@ -226,11 +241,42 @@ class AnomalyDetectionAgent:
             metrics["errors"].append(str(e))
             raise
 
+    def _load_history(self, conn, station_id, bucket_start, dow, hour):
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT pickup_count, return_count
+                FROM station_hourly_metrics
+                WHERE station_id = %s AND bucket_start < %s
+                  AND EXTRACT(DOW FROM (bucket_start AT TIME ZONE %s))::INTEGER = %s
+                  AND EXTRACT(HOUR FROM (bucket_start AT TIME ZONE %s))::INTEGER = %s
+                ORDER BY bucket_start DESC
+                LIMIT 52
+                """,
+                (station_id, bucket_start, self.time_zone, dow, self.time_zone, hour),
+            )
+            rows = cur.fetchall()
+        return (
+            [float(row[0]) for row in rows],
+            [float(row[1]) for row in rows],
+        )
+
+    def _select_detector(self, detectors, history):
+        if self.detection_algorithm != "dynamic":
+            return self.detection_algorithm, detectors[self.detection_algorithm]
+        if len(history) >= 20:
+            center = median(history)
+            if median([abs(value - center) for value in history]) > 0:
+                return "mad", detectors["mad"]
+        if len(history) >= 10 and min(history) != max(history):
+            return "z_score", detectors["z_score"]
+        return "relative_deviation", detectors["relative_deviation"]
+
     def _process_metric(
         self,
         conn,
         lifecycle_manager,
-        detector,
+        detectors,
         metric_id: int,
         station_id: str,
         bucket_start: datetime,
@@ -242,6 +288,7 @@ class AnomalyDetectionAgent:
         hour: int,
         agent_run_id: str,
         metrics: Dict[str, Any],
+        history,
     ) -> None:
         """
         Process a single metric for anomalies.
@@ -255,22 +302,31 @@ class AnomalyDetectionAgent:
             ... (other parameters)
             metrics: Metrics dictionary to update
         """
-        if not detector.can_detect(float(observed_pickups), float(expected_pickups)):
-            raise ValueError(
-                f"Anomaly algorithm {self.detection_algorithm} requires historical "
-                "observations that this agent does not currently load"
-            )
-        # Detect pickups anomaly
-        pickup_result = detector.detect(
-            observed=float(observed_pickups),
-            expected=float(expected_pickups),
-        )
+        results = []
+        for observed, expected, values in (
+            (observed_pickups, expected_pickups, history[0]),
+            (observed_returns, expected_returns, history[1]),
+        ):
+            name, detector = self._select_detector(detectors, values)
+            if not detector.can_detect(float(observed), float(expected), values):
+                raise ValueError(f"Anomaly algorithm {name} has insufficient historical data")
+            if name in ("z_score", "mad"):
+                center = median(values)
+                dispersion = (
+                    median([abs(value - center) for value in values])
+                    if name == "mad" else max(values) - min(values)
+                )
+                if dispersion == 0:
+                    raise ValueError(f"Anomaly algorithm {name} has zero historical dispersion")
+            result = detector.detect(float(observed), float(expected), values)
+            result.evidence["selected_algorithm"] = name
+            result.evidence["historical_samples"] = len(values)
+            distribution = metrics["algorithm_distribution"]
+            distribution[name] = distribution.get(name, 0) + 1
+            reference = result.evidence.get("mean", result.evidence.get("median", expected))
+            results.append((result, reference))
 
-        # Detect returns anomaly
-        return_result = detector.detect(
-            observed=float(observed_returns),
-            expected=float(expected_returns),
-        )
+        (pickup_result, pickup_reference), (return_result, return_reference) = results
 
         # Process pickup anomaly if detected
         if pickup_result.detected:
@@ -282,7 +338,7 @@ class AnomalyDetectionAgent:
                 "pickup",
                 pickup_result,
                 observed_pickups,
-                expected_pickups,
+                pickup_reference,
                 agent_run_id,
                 metrics,
             )
@@ -297,7 +353,7 @@ class AnomalyDetectionAgent:
                 "return",
                 return_result,
                 observed_returns,
-                expected_returns,
+                return_reference,
                 agent_run_id,
                 metrics,
             )

@@ -169,8 +169,6 @@ def _run_recommendation(conn, run_id, anomaly_run_id):
 
     config = get_config()
     recommendation = config.recommendation
-    if recommendation.recommendation_strategy != "priority_weighted":
-        raise ValueError("Only the priority_weighted recommendation strategy is supported")
     if recommendation.enable_live_status or recommendation.enable_nearby_alternatives:
         raise ValueError("Live status and nearby alternatives are not supported by this agent")
     return RecommendationAgent(
@@ -182,4 +180,5 @@ def _run_recommendation(conn, run_id, anomaly_run_id):
         min_bikes_to_move=recommendation.min_bikes_to_move,
         max_bikes_per_recommendation=recommendation.max_bikes_per_recommendation,
         max_recommendations=recommendation.max_recommendations,
+        strategy=recommendation.recommendation_strategy,
     ).run(conn, run_id, anomaly_run_id=anomaly_run_id)

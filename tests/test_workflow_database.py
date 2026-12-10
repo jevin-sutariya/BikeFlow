@@ -185,3 +185,65 @@ class WorkflowDatabaseTests(TestCase):
                 (str(execution_id),),
             )
             self.assertEqual(cur.fetchone(), ("failed", "failed test stage", "anomaly"))
+
+    def test_z_auto_agents_and_labeled_flow_only_fallback(self):
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO stations (station_id, latitude, longitude) "
+                "VALUES ('auto-source', 40.7, -73.99), ('auto-target', 40.701, -73.99)"
+            )
+            for station in ("auto-source", "auto-target"):
+                for week in range(23):
+                    base = 9 + week % 3
+                    pickups = 40 if station == "auto-target" and week == 22 else base
+                    returns = 40 if station == "auto-source" and week == 22 else base
+                    cur.execute(
+                        """
+                        INSERT INTO station_hourly_metrics
+                            (station_id, bucket_start, pickup_count, return_count, net_flow)
+                        VALUES (%s, '2026-01-01 12:00:00+00'::timestamptz
+                                + %s * interval '7 days', %s, %s, %s)
+                        """,
+                        (station, week, pickups, returns, returns - pickups),
+                    )
+
+        config = ConfigManager()
+        config.demand.forecasting_algorithm = "auto"
+        config.demand.time_zone = "UTC"
+        config.anomaly.anomaly_algorithm = "dynamic"
+        config.anomaly.time_zone = "UTC"
+        config.recommendation.recommendation_strategy = "auto"
+        config.recommendation.time_zone = "UTC"
+        config.recommendation.min_snapshot_stations = 2
+        config.recommendation.max_distance_km = 0.01
+        with patch("coordinator.agent_execution.get_config", return_value=config), patch(
+            "coordinator.agent_execution.get_db_connection", self.connect
+        ):
+            graph = build_bikeflow_graph()
+            dynamic = graph.invoke({"pipeline_id": "auto-dynamic"})
+            self.assertEqual(dynamic["pipeline_status"], "completed", dynamic)
+            self.assertEqual(set(dynamic["demand_result"]["algorithm_distribution"]),
+                             {"historical_mean", "rolling_average", "ewma"})
+            self.assertEqual(set(dynamic["anomaly_result"]["algorithm_distribution"]),
+                             {"relative_deviation", "z_score", "mad"})
+            self.assertEqual(dynamic["recommendation_result"]["signal_basis"], "anomaly_and_flow")
+
+            config.anomaly.anomaly_algorithm = "relative_deviation"
+            config.anomaly.min_absolute_difference = 1000
+            config.recommendation.max_distance_km = 2.0
+            fallback = graph.invoke({"pipeline_id": "auto-fallback"})
+            self.assertEqual(fallback["pipeline_status"], "completed", fallback)
+            result = fallback["recommendation_result"]
+            self.assertEqual(result["recommendations_created"], 1)
+            self.assertEqual(result["selection_strategy"], "nearest_surplus")
+            self.assertEqual(result["signal_basis"], "historical_flow_only")
+
+        with self.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT evidence, explanation FROM recommendations WHERE agent_run_id = %s",
+                (result["agent_run_id"],),
+            )
+            evidence, explanation = cur.fetchone()
+            self.assertEqual(evidence["signal_basis"], "historical_flow_only")
+            self.assertIn("Lower-confidence", explanation)
+            self.assertIn("not been verified", explanation)

@@ -301,7 +301,7 @@ Standalone and LangGraph workers create a `demand` row in `agent_runs`, set it t
 - Implementation: [agents/anomaly/agent.py](agents/anomaly/agent.py)
 - Standalone entry point: [agents/anomaly/worker.py](agents/anomaly/worker.py)
 
-The agent evaluates metrics with the configured demand `forecast_method` (by default `historical_mean`) and non-NULL pickup and return baselines. The current anomaly workflow supports `relative_deviation`; algorithms requiring historical samples fail explicitly until those samples are supplied.
+The agent evaluates metrics with the configured demand `forecast_method` (by default `historical_mean`) and non-NULL pickup and return baselines.
 
 #### Formula
 
@@ -447,9 +447,35 @@ provided Kafka event publisher. Agent-stage failures take the explicit
 `failure` route and publish `agent.failed` and `pipeline.failed`; successful
 execution publishes `pipeline.completed`. Event publication is best-effort so
 a reporting failure does not interrupt the database-backed agent work.
-The recommendation agent currently supports the `priority_weighted` strategy
-without live status or nearby alternatives; selecting unsupported options fails
-the run rather than silently ignoring them.
+The recommendation agent supports `priority_weighted`, `nearest_surplus`, and
+the opt-in `auto` strategy. Live status and nearby alternatives remain unsupported.
+
+### Optional availability-based algorithm selection
+
+Defaults remain unchanged. Set these environment variables to opt in:
+
+```text
+DEMAND_FORECASTING_ALGORITHM=auto
+ANOMALY_ALGORITHM=dynamic
+RECOMMENDATION_STRATEGY=auto
+```
+
+- Demand uses only earlier observations of the same station, weekday and hour:
+  historical mean with at least the configured minimum samples, rolling average
+  from seven comparable observations, and EWMA from 21 (with the default
+  seven-observation rolling window). `forecast_method` is recorded as `auto`;
+  the run summary reports the selected algorithms.
+- Anomaly detection uses at most 52 prior comparable observations: MAD with at
+  least 20 and nonzero MAD, otherwise z-score with at least 10 and nonzero
+  variance, otherwise relative deviation. Run summaries count selections and
+  anomaly evidence identifies the selected algorithm.
+- Recommendation uses priority-weighted ranking when qualifying anomaly
+  signals exist on both sides. Otherwise it selects nearest feasible historical
+  flow pairs and labels them lower-confidence. These are historical estimates,
+  **not** verified live bicycle or dock availability.
+
+These are deterministic data-availability rules, not accuracy guarantees or
+majority votes. Automatic forecasting does not select the seasonal method.
 
 The Kafka worker commits each processed request after graph execution. The
 workflow does not currently have durable LangGraph checkpointing, automatic
@@ -778,8 +804,12 @@ It includes LangGraph, psycopg2-binary, python-dotenv, and kafka-python.
 |---|---|
 | `postgres` | PostgreSQL 16, host port 5433 to container port 5432, persistent named volume |
 | `kafka` | Apache Kafka 4.4.0 broker/controller, external host port 29092, internal port 9092 |
+| `db-migrate` | Applies the workflow migration before dependent services start |
 | `spark-preprocess` | Profile `preprocess`; builds Spark image and mounts the repository at `/app` |
-| `workflow-worker` | Builds agent image and runs the long-lived Kafka/LangGraph worker |
+| `agents-worker` | Builds agent image and runs the long-lived Kafka/LangGraph worker |
+| `agent-db-check` | Profile `tools`; checks the agent's database connection |
+| `api-server` | FastAPI service, host port 8080 |
+| `dashboard` | Profile `dashboard`; Streamlit service, host port 8501 |
 
 PostgreSQL uses the external Docker volume:
 
@@ -789,7 +819,15 @@ bikeflow_postgres_data
 
 Do not remove it during normal shutdown.
 
-The worker waits for healthy PostgreSQL and Kafka containers. PostgreSQL health uses `pg_isready`. Kafka health lists topics through the broker's internal listener.
+Kafka uses the named volume `bikeflow_kafka_data` by default. To preserve data
+from an existing Kafka container's anonymous volume, find its volume name with
+`docker inspect bikeflow-kafka`, set `KAFKA_DATA_VOLUME` to that name in `.env`,
+and stop the old broker before starting its replacement. Do not mount the same
+Kafka data volume in two running brokers.
+
+The worker waits for healthy PostgreSQL and Kafka containers and a successful
+database migration. PostgreSQL health uses `pg_isready`. Kafka health lists
+topics through the broker's internal listener.
 ### 6.1 Python virtual environment
 
 The workflow worker initializes the required Kafka topics before starting the coordinator. The maximum consumer polling interval is configured to 60 minutes to support long-running agent workflows.
@@ -800,11 +838,11 @@ The workflow worker initializes the required Kafka topics before starting the co
 docker compose up -d
 ```
 
-Starts services normally. It is appropriate for the long-running `workflow-worker` and infrastructure services.
+Starts services normally. It is appropriate for the long-running `agents-worker` and infrastructure services.
 
 ```powershell
 docker compose run --rm spark-preprocess
-docker compose run --rm workflow-worker python -m agents.demand.worker
+docker compose run --rm agents-worker python -m agents.demand.worker
 ```
 
 Runs a one-off service container and removes it afterward. Compose service overrides replace the default command.
@@ -880,27 +918,21 @@ The repository has separate full and container dependency files. Use `requiremen
 ### Docker setup
 
 ```powershell
+docker volume create bikeflow_postgres_data
+docker volume create bikeflow_kafka_data
 docker compose build
 docker compose up -d postgres kafka
 docker compose ps
 ```
 
-Initialize a **new** database:
+If reusing an existing Kafka data volume, set `KAFKA_DATA_VOLUME` to its name
+instead of creating `bikeflow_kafka_data`.
 
-```powershell
-Get-Content database/schema.sql |
-  docker exec -i bikeflow-postgres psql -U postgres -d bikeflow
-```
-
-For an existing database with the original schema, apply the non-destructive
-workflow migration instead (it adds the lifecycle and execution-tracking tables):
-
-```powershell
-Get-Content database/workflow_migration.sql |
-  docker exec -i bikeflow-postgres psql -U postgres -d bikeflow
-```
-
-Rebuild and restart the workflow worker after applying the migration. Database
+The schema is initialized automatically only when PostgreSQL's data volume is
+new. The `db-migrate` service applies the workflow migration to existing
+databases when the worker or API starts; it requires the original base schema.
+Run `docker compose run --rm db-migrate` to apply it independently.
+Database
 integration tests require a disposable, empty database specified with
 `BIKEFLOW_TEST_DATABASE_DSN`; they create tables and test data in that database.
 For an `agent_execution.requested` event, the worker claims an existing queued
@@ -1041,8 +1073,8 @@ FROM station_hourly_metrics;
 **Solution:**
 
 ```powershell
-docker compose build --no-cache workflow-worker
-docker compose up -d --force-recreate workflow-worker
+docker compose build --no-cache agents-worker
+docker compose up -d --force-recreate agents-worker
 ```
 
 A normal image rebuild after source changes is:
@@ -1094,7 +1126,7 @@ python -m agents.demand.worker
 Inside Compose:
 
 ```powershell
-docker compose run --rm workflow-worker python -m agents.demand.worker
+docker compose run --rm agents-worker python -m agents.demand.worker
 ```
 
 ### Run anomaly agent
@@ -1106,7 +1138,7 @@ python -m agents.anomaly.worker
 Or:
 
 ```powershell
-docker compose run --rm workflow-worker python -m agents.anomaly.worker
+docker compose run --rm agents-worker python -m agents.anomaly.worker
 ```
 
 ### Run recommendation agent
@@ -1118,14 +1150,14 @@ python -m agents.recommendation.worker
 Or:
 
 ```powershell
-docker compose run --rm workflow-worker python -m agents.recommendation.worker
+docker compose run --rm agents-worker python -m agents.recommendation.worker
 ```
 
 ### Start Kafka/LangGraph worker
 
 ```powershell
-docker compose up -d workflow-worker
-docker compose logs -f workflow-worker
+docker compose up -d agents-worker
+docker compose logs -f agents-worker
 ```
 
 ### Submit full pipeline
@@ -1139,7 +1171,7 @@ python -m coordinator.submit --pipeline-id demo-001
 Inside Compose:
 
 ```powershell
-docker compose run --rm workflow-worker python -m coordinator.submit --pipeline-id demo-001
+docker compose run --rm agents-worker python -m coordinator.submit --pipeline-id demo-001
 ```
 
 ### Monitor Kafka events
@@ -1147,20 +1179,20 @@ docker compose run --rm workflow-worker python -m coordinator.submit --pipeline-
 Host-side:
 
 ```powershell
-python -m kafka.read_events --timeout 60 --from-beginning
+python -m kafka_integration.read_events --timeout 60 --from-beginning
 ```
 
 Inside Compose:
 
 ```powershell
-docker compose run --rm workflow-worker python -m kafka_integration.read_events --timeout 60 --from-beginning
+docker compose run --rm agents-worker python -m kafka_integration.read_events --timeout 60 --from-beginning
 ```
 
 ### View workflow logs
 
 ```powershell
-docker compose logs -f workflow-worker
-docker compose logs --tail=200 workflow-worker
+docker compose logs -f agents-worker
+docker compose logs --tail=200 agents-worker
 docker compose ps
 ```
 
@@ -1198,10 +1230,10 @@ ORDER BY anomaly_type;
 From the BikeFlow project root, start PostgreSQL and the API as separate containers in the same Compose project:
 
 ```powershell
-docker compose -f .\docker-compose.db.yml -f .\docker-compose.api.yml up --build -d
+docker compose up --build -d api-server
 ```
 
-Open the interactive API documentation at `http://localhost:8000/docs`. Try:
+Open the interactive API documentation at `http://localhost:8080/docs`. Try:
 
 - `GET /health` to check that the API process is responding.
 - `GET /stations?limit=10` to ask the API for up to ten stations from PostgreSQL.
@@ -1213,12 +1245,12 @@ The API container connects to the database using the Compose service hostname `p
 Start PostgreSQL, the API, and the dashboard as separate containers in one Compose project:
 
 ```powershell
-docker compose -f .\docker-compose.db.yml -f .\docker-compose.api.yml -f .\docker-compose.dashboard.yml up --build -d
+docker compose --profile dashboard up --build -d dashboard
 ```
 
-Open `http://localhost:8501`. The dashboard fetches available stations and date bounds from FastAPI, then calls the API for hourly metrics matching the selected date range and optional station. Inside the Compose network, it calls `http://api:8000`; it does not connect directly to PostgreSQL. The dashboard displays totals, an hourly pickups/returns chart, and the matching metric rows. The API caps each metrics response at 10,000 rows, so narrow the date range or select one station for larger datasets.
+Open `http://localhost:8501`. The dashboard fetches available stations and date bounds from FastAPI, then calls the API for hourly metrics matching the selected date range and optional station. Inside the Compose network, it calls `http://api-server:8000`; it does not connect directly to PostgreSQL. The dashboard displays totals, an hourly pickups/returns chart, and the matching metric rows. The API caps each metrics response at 10,000 rows, so narrow the date range or select one station for larger datasets.
 
-The API is also published on host port `8000` for local testing and Swagger at `http://localhost:8000/docs`. PostgreSQL is published on host port `5433` for optional host-side database tools.
+The API is also published on host port `8080` for local testing and Swagger at `http://localhost:8080/docs`. PostgreSQL is published on host port `5433` for optional host-side database tools.
 
 ### 6.12 Stop containers safely
 ### Count recommendations
@@ -1246,24 +1278,21 @@ ORDER BY started_at DESC;
 
 ### 6.10 Test agent-container database connectivity
 
-From the BikeFlow project root, run the database and agent Compose files together:
+From the BikeFlow project root, run the one-shot connectivity check:
 
 ```powershell
-docker compose -f .\docker-compose.db.yml -f .\docker-compose.agent.yml run --build --rm agent-db-check
+docker compose --profile tools run --build --rm agent-db-check
 ```
 
-Compose combines both files into one project, so the agent and PostgreSQL share a network. The agent connects to the PostgreSQL service at `postgres:5432` (not `localhost:5433`, which is for connections from the Windows host). The database health check makes Compose wait until PostgreSQL is accepting connections.
+The agent connects to the PostgreSQL service at `postgres:5432` (not `localhost:5433`, which is for connections from the Windows host). Compose waits for database health and the migration.
 
-The one-shot check prints the connected database/server and reads the row count from `public.stations`. A count of zero means the query succeeded but station data has not been loaded yet. The `--rm` option removes the check container when it exits; PostgreSQL remains running. The local default password is `12345678`; if you change it, set `POSTGRES_PASSWORD` consistently for the database and agent, noting that changing the Compose value does not update a role in an already-initialized database volume.
+The one-shot check prints the connected database/server and reads the row count from `public.stations`. A count of zero means the query succeeded but station data has not been loaded yet. The `--rm` option removes the check container when it exits; PostgreSQL remains running. Set `POSTGRES_PASSWORD` consistently; changing the Compose value does not update a role in an already-initialized database volume.
 
 ### 6.11 Stop containers safely
 ### Stop containers safely
 
 ```powershell
 docker compose stop
-docker compose -f docker-compose.spark.yml down
-docker compose -f .\docker-compose.db.yml -f .\docker-compose.api.yml -f .\docker-compose.dashboard.yml down
-docker compose -f .\docker-compose.db.yml -f .\docker-compose.agent.yml down
 ```
 
 To remove containers while preserving the named PostgreSQL volume:
@@ -1453,14 +1482,14 @@ ORDER BY priority;
 
 ```powershell
 docker compose ps
-docker compose logs --tail=100 postgres kafka workflow-worker
+docker compose logs --tail=100 postgres kafka agents-worker
 docker exec bikeflow-postgres pg_isready -U postgres -d bikeflow
 ```
 
 ### Kafka event validation
 
 ```powershell
-python -m kafka.read_events --timeout 30 --from-beginning
+python -m kafka_integration.read_events --timeout 30 --from-beginning
 ```
 
 Successful pipeline execution should show `agent.completed` events for each stage and `pipeline.completed`. Failures should show `pipeline.failed` and a corresponding failed `agent_runs` row where an agent stage failed.
