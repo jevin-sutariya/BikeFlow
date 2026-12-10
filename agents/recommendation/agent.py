@@ -15,6 +15,8 @@ import math
 from typing import Any
 
 from psycopg2.extras import Json
+from agents.recommendation.priority import StationPriorityCalculator
+from agents.recommendation.feasibility import FeasibilityChecker
 
 
 class RecommendationAgent:
@@ -66,7 +68,8 @@ class RecommendationAgent:
         delta_lambda = math.radians(lon2 - lon1)
         a = (
             math.sin(delta_phi / 2) ** 2
-            + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lambda / 2) ** 2
+            + math.cos(phi1) * math.cos(phi2)
+            * math.sin(delta_lambda / 2) ** 2
         )
         return 2 * earth_radius_km * math.asin(min(1.0, math.sqrt(a)))
 
@@ -93,12 +96,14 @@ class RecommendationAgent:
             "status",
             "agent_run_id",
         }
-        cur.execute("""
+        cur.execute(
+            """
             SELECT column_name
             FROM information_schema.columns
             WHERE table_schema = current_schema()
               AND table_name = 'recommendations'
-            """)
+            """
+        )
         actual_columns = {row[0] for row in cur.fetchall()}
         missing = sorted(required_columns - actual_columns)
         if missing:
@@ -109,36 +114,20 @@ class RecommendationAgent:
             )
 
     def _load_latest_anomaly_run(self, cur):
-        cur.execute("""
+        cur.execute(
+            """
             SELECT agent_run_id
             FROM agent_runs
             WHERE agent_name = 'anomaly'
               AND status = 'completed'
             ORDER BY completed_at DESC NULLS LAST, started_at DESC
             LIMIT 1
-            """)
-        row = cur.fetchone()
-        if not row:
-            raise ValueError(
-                "No completed Anomaly Agent run exists. Run anomaly detection first."
-            )
-        return row[0]
-
-    def _validate_anomaly_run(self, cur, anomaly_run_id):
-        cur.execute(
             """
-            SELECT agent_run_id
-            FROM agent_runs
-            WHERE agent_run_id = %s
-              AND agent_name = 'anomaly'
-              AND status = 'completed'
-            """,
-            (anomaly_run_id,),
         )
         row = cur.fetchone()
         if not row:
             raise ValueError(
-                "The supplied Anomaly Agent run does not exist or is not completed."
+                "No completed Anomaly Agent run exists. Run anomaly detection first."
             )
         return row[0]
 
@@ -275,7 +264,9 @@ class RecommendationAgent:
                 if row["net_flow"] is not None
                 else (row["return_count"] - row["pickup_count"])
             )
-            expected_net_flow = float(row["expected_returns"] - row["expected_pickups"])
+            expected_net_flow = float(
+                row["expected_returns"] - row["expected_pickups"]
+            )
             flow_deviation = actual_net_flow - expected_net_flow
 
             common = {
@@ -289,25 +280,21 @@ class RecommendationAgent:
                 flow_deviation >= self.min_flow_pressure
                 and row["source_signal_count"] > 0
             ):
-                sources.append(
-                    {
-                        **common,
-                        "available_bikes": flow_deviation,
-                        "severity_weight": int(row["source_severity_weight"]),
-                    }
-                )
+                sources.append({
+                    **common,
+                    "available_bikes": flow_deviation,
+                    "severity_weight": int(row["source_severity_weight"]),
+                })
 
             elif (
                 flow_deviation <= -self.min_flow_pressure
                 and row["target_signal_count"] > 0
             ):
-                targets.append(
-                    {
-                        **common,
-                        "needed_bikes": abs(flow_deviation),
-                        "severity_weight": int(row["target_severity_weight"]),
-                    }
-                )
+                targets.append({
+                    **common,
+                    "needed_bikes": abs(flow_deviation),
+                    "severity_weight": int(row["target_severity_weight"]),
+                })
 
         return sources, targets
 
@@ -327,7 +314,9 @@ class RecommendationAgent:
                 if distance_km > self.max_distance_km:
                     continue
 
-                transferable = min(source["available_bikes"], target["needed_bikes"])
+                transferable = min(
+                    source["available_bikes"], target["needed_bikes"]
+                )
                 suggested_bikes = min(
                     int(math.floor(transferable)),
                     self.max_bikes_per_recommendation,
@@ -335,28 +324,32 @@ class RecommendationAgent:
                 if suggested_bikes < self.min_bikes_to_move:
                     continue
 
-                pressure_component = min(transferable / 10.0, 1.0)
-                severity_component = (
+                demand_component = min(transferable / 10.0, 1.0)
+                anomaly_component = (
                     source["severity_weight"] + target["severity_weight"]
                 ) / 8.0
-                proximity_component = max(0.0, 1.0 - distance_km / self.max_distance_km)
+                shortage_component = max(
+                    0.0, 1.0 - distance_km / self.max_distance_km
+                )
+                overflow_component = min(
+                    abs(source["flow_deviation"]) / 15.0, 1.0
+                )
                 score = round(
-                    35 * pressure_component
-                    + 40 * severity_component
-                    + 25 * proximity_component,
+                    25 * demand_component
+                    + 40 * anomaly_component
+                    + 20 * shortage_component
+                    + 15 * overflow_component,
                     2,
                 )
 
-                pairs.append(
-                    {
-                        "source": source,
-                        "target": target,
-                        "distance_km": round(distance_km, 3),
-                        "suggested_bike_count": suggested_bikes,
-                        "priority_score": score,
-                        "priority": self._priority(score),
-                    }
-                )
+                pairs.append({
+                    "source": source,
+                    "target": target,
+                    "distance_km": round(distance_km, 3),
+                    "suggested_bike_count": suggested_bikes,
+                    "priority_score": score,
+                    "priority": self._priority(score),
+                })
 
         # Highest-scoring transfer first; only one transfer per station in
         # each snapshot so the same observed surplus/deficit is not allocated
@@ -385,7 +378,7 @@ class RecommendationAgent:
 
         return pairs, selected
 
-    def run(self, conn, agent_run_id, anomaly_run_id=None) -> dict[str, Any]:
+    def run(self, conn, agent_run_id, *, anomaly_run_id=None) -> dict[str, Any]:
         """Create pending redistribution recommendations in the caller's transaction."""
         if agent_run_id is None:
             raise ValueError("agent_run_id is required")
@@ -405,7 +398,16 @@ class RecommendationAgent:
             if anomaly_run_id is None:
                 anomaly_run_id = self._load_latest_anomaly_run(cur)
             else:
-                anomaly_run_id = self._validate_anomaly_run(cur, anomaly_run_id)
+                cur.execute(
+                    """
+                    SELECT agent_run_id FROM agent_runs
+                    WHERE agent_run_id = %s AND agent_name = 'anomaly'
+                      AND status = 'completed'
+                    """,
+                    (anomaly_run_id,),
+                )
+                if not cur.fetchone():
+                    raise ValueError("The specified Anomaly run is not completed")
             snapshot_time = self._load_snapshot(cur)
             station_rows = self._load_station_snapshot(
                 cur, snapshot_time, anomaly_run_id
@@ -416,7 +418,6 @@ class RecommendationAgent:
             created = 0
             skipped_existing_pair = 0
             priority_counts = {"low": 0, "medium": 0, "high": 0}
-            generated_recommendations = []
 
             for pair in selected_pairs:
                 source = pair["source"]
@@ -443,22 +444,35 @@ class RecommendationAgent:
                     "source": {
                         "station_id": source["station_id"],
                         "metric_id": source["metric_id"],
-                        "flow_deviation_bikes": round(source["flow_deviation"], 3),
-                        "high_or_above_anomaly_count": source["source_signal_count"],
-                        "max_anomaly_severity_weight": source["severity_weight"],
+                        "flow_deviation_bikes": round(
+                            source["flow_deviation"], 3
+                        ),
+                        "high_or_above_anomaly_count": source[
+                            "source_signal_count"
+                        ],
+                        "max_anomaly_severity_weight": source[
+                            "severity_weight"
+                        ],
                     },
                     "target": {
                         "station_id": target["station_id"],
                         "metric_id": target["metric_id"],
-                        "flow_deviation_bikes": round(target["flow_deviation"], 3),
-                        "high_or_above_anomaly_count": target["target_signal_count"],
-                        "max_anomaly_severity_weight": target["severity_weight"],
+                        "flow_deviation_bikes": round(
+                            target["flow_deviation"], 3
+                        ),
+                        "high_or_above_anomaly_count": target[
+                            "target_signal_count"
+                        ],
+                        "max_anomaly_severity_weight": target[
+                            "severity_weight"
+                        ],
                     },
                     "distance_km": pair["distance_km"],
                     "scoring": {
-                        "pressure_weight": 0.35,
-                        "severity_weight": 0.40,
-                        "proximity_weight": 0.25,
+                        "demand_weight": 0.25,
+                        "anomaly_weight": 0.40,
+                        "shortage_weight": 0.20,
+                        "overflow_weight": 0.15,
                         "priority_score": pair["priority_score"],
                     },
                 }
@@ -486,7 +500,6 @@ class RecommendationAgent:
                         agent_run_id
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
-                    RETURNING recommendation_id
                     """,
                     (
                         source["station_id"],
@@ -501,24 +514,8 @@ class RecommendationAgent:
                         agent_run_id,
                     ),
                 )
-                recommendation_id = cur.fetchone()[0]
-                created += 1
-                priority_counts[pair["priority"]] += 1
-
-                generated_recommendations.append(
-                    {
-                        "recommendation_id": recommendation_id,
-                        "source_station_id": source["station_id"],
-                        "target_station_id": target["station_id"],
-                        "suggested_bike_count": pair["suggested_bike_count"],
-                        "priority": pair["priority"],
-                        "priority_score": pair["priority_score"],
-                        "distance_km": pair["distance_km"],
-                        "explanation": explanation,
-                        "evidence": evidence,
-                        "status": "pending",
-                    }
-                )
+                created += cur.rowcount
+                priority_counts[pair["priority"]] += cur.rowcount
 
         return {
             "agent_name": "recommendation",
@@ -539,5 +536,4 @@ class RecommendationAgent:
             "max_distance_km": self.max_distance_km,
             "min_bikes_to_move": self.min_bikes_to_move,
             "max_bikes_per_recommendation": self.max_bikes_per_recommendation,
-            "generated_recommendations": generated_recommendations,
         }

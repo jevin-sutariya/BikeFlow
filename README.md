@@ -162,7 +162,7 @@ BikeFlow/
 |---|---|
 | [ingestion/preprocess.py](ingestion/preprocess.py) | Extracts ZIP files, cleans trips, builds events/hourly metrics/stations, and writes Parquet |
 | [database/repository.py](database/repository.py) | Loads station and hourly metric Parquet datasets into PostgreSQL |
-| [database/schema.sql](database/schema.sql) | Creates the implementation's six data tables, foreign keys, constraints, and indexes |
+| [database/schema.sql](database/schema.sql) | Creates the application tables, foreign keys, constraints, and indexes |
 | [agents/demand/agent.py](agents/demand/agent.py) | Calculates the historical-only station weekday/hour baselines |
 | [agents/anomaly/agent.py](agents/anomaly/agent.py) | Scores pickup/return deviations and inserts anomalies |
 | [agents/recommendation/agent.py](agents/recommendation/agent.py) | Finds and ranks nearby surplus/deficit station pairs |
@@ -278,18 +278,18 @@ expected_returns(t) = average(previous return_count values)
                       for s, d, h, with time < t
 ```
 
-The SQL partitions by:
+The agent groups observations by:
 
 - `station_id`
 - New York local day of week
 - New York local hour
 
-It sorts by `bucket_start` and `metric_id`, with a window ending at one preceding row. The current observation and future observations are excluded. A minimum of three previous observations is required.
+It sorts by `bucket_start` and uses only preceding observations. The current observation and future observations are excluded. By default, a minimum of three previous observations is required.
 
 The forecast method is:
 
 ```text
-weekday_hour_historical_mean_min3
+historical_mean
 ```
 
 Records with fewer than three previous comparable observations retain `NULL` expected values and `NULL` forecast method. This is normal for early observations and sparse station/hour combinations.
@@ -301,7 +301,7 @@ Standalone and LangGraph workers create a `demand` row in `agent_runs`, set it t
 - Implementation: [agents/anomaly/agent.py](agents/anomaly/agent.py)
 - Standalone entry point: [agents/anomaly/worker.py](agents/anomaly/worker.py)
 
-The agent evaluates only metrics whose `forecast_method` equals `weekday_hour_historical_mean_min3` and which have non-NULL pickup and return baselines.
+The agent evaluates metrics with the configured demand `forecast_method` (by default `historical_mean`) and non-NULL pickup and return baselines. The current anomaly workflow supports `relative_deviation`; algorithms requiring historical samples fail explicitly until those samples are supplied.
 
 #### Formula
 
@@ -336,7 +336,7 @@ An observation where pickup or return differs from its baseline produces one of:
 - `return_spike`
 - `return_drop`
 
-The agent inserts one row per qualifying metric/dimension into `station_anomalies`, including observed, expected, score, severity, description, and JSON evidence. `detected_at` uses PostgreSQL's current timestamp. The anomaly evidence stores the UTC bucket, New York local bucket, thresholds, and forecast method.
+The agent inserts one row per qualifying metric/dimension into `station_anomalies`, including observed, expected, score, severity, description, and JSON evidence. Lifecycle state is stored separately in `anomaly_lifecycles`.
 
 The agent requires a non-NULL caller `agent_run_id`. It updates the corresponding row in `agent_runs` as `completed` or `failed`. Repeated runs insert new anomaly history; they do not create a current-anomaly-only table.
 
@@ -348,7 +348,7 @@ The agent requires a non-NULL caller `agent_run_id`. It updates the correspondin
 The recommendation agent:
 
 1. Requires at least one completed Anomaly Agent run.
-2. Uses the latest completed anomaly run.
+2. Uses this pipeline's completed anomaly run, or the latest completed run for a standalone invocation.
 3. Finds the latest station-hour snapshot that contains at least 10 stations with both baselines.
 4. Falls back to a snapshot containing at least two eligible stations for smaller datasets.
 5. Calculates historical actual net flow and historical expected net flow:
@@ -421,8 +421,7 @@ coordinates the agents in dependency order:
 
 ```mermaid
 flowchart LR
-    START --> Started[pipeline_started]
-    Started --> Demand[demand]
+    START --> Demand[demand]
     Demand -->|success| Anomaly[anomaly]
     Demand -->|failure| Failed[failure]
     Anomaly -->|success| Recommendation[recommendation]
@@ -440,11 +439,17 @@ failed runs before returning an error to the graph. The Recommendation agent
 receives the Anomaly run ID created by the same pipeline instead of selecting
 an unrelated globally latest run.
 
-The graph publishes pipeline and per-agent lifecycle events through the
+The pipeline ID is a non-empty correlation string; standalone agents do not
+require one. Successful run summaries include the pipeline ID and, for
+Recommendation, the upstream anomaly run ID. Failure summaries preserve the
+same context. The graph publishes pipeline and per-agent lifecycle events through the
 provided Kafka event publisher. Agent-stage failures take the explicit
 `failure` route and publish `agent.failed` and `pipeline.failed`; successful
 execution publishes `pipeline.completed`. Event publication is best-effort so
 a reporting failure does not interrupt the database-backed agent work.
+The recommendation agent currently supports the `priority_weighted` strategy
+without live status or nearby alternatives; selecting unsupported options fails
+the run rather than silently ignoring them.
 
 The Kafka worker commits each processed request after graph execution. The
 workflow does not currently have durable LangGraph checkpointing, automatic
@@ -880,12 +885,26 @@ docker compose up -d postgres kafka
 docker compose ps
 ```
 
-Initialize or update the schema:
+Initialize a **new** database:
 
 ```powershell
 Get-Content database/schema.sql |
   docker exec -i bikeflow-postgres psql -U postgres -d bikeflow
 ```
+
+For an existing database with the original schema, apply the non-destructive
+workflow migration instead (it adds the lifecycle and execution-tracking tables):
+
+```powershell
+Get-Content database/workflow_migration.sql |
+  docker exec -i bikeflow-postgres psql -U postgres -d bikeflow
+```
+
+Rebuild and restart the workflow worker after applying the migration. Database
+integration tests require a disposable, empty database specified with
+`BIKEFLOW_TEST_DATABASE_DSN`; they create tables and test data in that database.
+For an `agent_execution.requested` event, the worker claims an existing queued
+`agent_executions` row and records the final result or failure there.
 
 Run preprocessing:
 
@@ -1134,7 +1153,7 @@ python -m kafka.read_events --timeout 60 --from-beginning
 Inside Compose:
 
 ```powershell
-docker compose run --rm workflow-worker python -m kafka.read_events --timeout 60 --from-beginning
+docker compose run --rm workflow-worker python -m kafka_integration.read_events --timeout 60 --from-beginning
 ```
 
 ### View workflow logs

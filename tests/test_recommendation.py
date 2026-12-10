@@ -58,7 +58,7 @@ class RecommendationAgentTests(unittest.TestCase):
         source = {
             "station_id": "S1", "metric_id": 1, "latitude": 40.7000,
             "longitude": -73.9900, "available_bikes": 8.0,
-            "severity_weight": 3,
+            "severity_weight": 3, "flow_deviation": 8.0,
         }
         target = {
             "station_id": "T1", "metric_id": 2, "latitude": 40.7010,
