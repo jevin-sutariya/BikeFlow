@@ -1,4 +1,4 @@
-"""Kafka worker that invokes the LangGraph BikeFlow agent pipeline."""
+"""Kafka-triggered LangGraph coordinator worker."""
 
 from __future__ import annotations
 
@@ -7,12 +7,17 @@ import logging
 import os
 import signal
 import uuid
-from typing import Any
 
+from confluent_kafka import Consumer, KafkaError
+from database.connection import get_db_connection
 from coordinator.graph import build_bikeflow_graph
+from coordinator.agent_execution import (
+    execute_anomaly_agent,
+    execute_demand_agent,
+    execute_recommendation_agent,
+)
 from kafka_integration.agent_publisher import KafkaEventPublisher
-from kafka_integration.consumer import BikeFlowConsumer
-from kafka_integration.topics import REQUEST_TOPIC
+from kafka_integration.topics import create_topics
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -21,47 +26,18 @@ logging.basicConfig(
 logger = logging.getLogger("bikeflow.coordinator.worker")
 
 
-def process_pipeline_request(
-    request: Any,
-    graph,
-    publisher: KafkaEventPublisher,
-) -> dict[str, Any] | None:
-    """Validate and invoke a pipeline request; ignore unrelated event types."""
-    if not isinstance(request, dict):
-        raise ValueError("Pipeline request must be a JSON object")
-    if request.get("event_type") != "pipeline.requested":
-        logger.warning(
-            "Ignoring unsupported request event: %s",
-            request.get("event_type"),
-        )
-        return None
-
-    pipeline_id = request.get("pipeline_id") or str(uuid.uuid4())
-    if not isinstance(pipeline_id, str) or not pipeline_id.strip():
-        raise ValueError("pipeline_id must be a non-empty string")
-    requested_at = request.get("requested_at", "")
-    if not isinstance(requested_at, str):
-        raise ValueError("requested_at must be a string")
-
-    logger.info("Starting BikeFlow pipeline %s", pipeline_id)
-    result = graph.invoke({
-        "pipeline_id": pipeline_id,
-        "requested_at": requested_at,
-    })
-    logger.info(
-        "Pipeline %s finished with status %s",
-        pipeline_id,
-        result.get("pipeline_status", "unknown"),
-    )
-    return result
-
-
 def main() -> None:
-    group_id = os.getenv(
-        "KAFKA_COORDINATOR_GROUP",
-        "bikeflow-langgraph-coordinator",
-    )
-    consumer = BikeFlowConsumer(topics=[REQUEST_TOPIC], group_id=group_id)
+    request_topic = os.getenv("KAFKA_REQUEST_TOPIC", "bikeflow.pipeline.requests")
+    bootstrap_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+    create_topics()
+    consumer = Consumer({
+        "bootstrap.servers": bootstrap_servers,
+        "group.id": os.getenv("KAFKA_COORDINATOR_GROUP", "bikeflow-langgraph-coordinator"),
+        "auto.offset.reset": "earliest",
+        "enable.auto.commit": False,
+        "allow.auto.create.topics": True,
+        "max.poll.interval.ms": int(os.getenv("KAFKA_MAX_POLL_INTERVAL_MS", "3600000")),
+    })
     publisher = KafkaEventPublisher()
     graph = build_bikeflow_graph(publisher)
     stopping = False
@@ -72,37 +48,180 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
+    consumer.subscribe([request_topic])
+    logger.info("Listening for pipeline requests on %s", request_topic)
 
-    logger.info("Listening for pipeline requests on %s", REQUEST_TOPIC)
     try:
         while not stopping:
-            records = consumer.consumer.poll(timeout_ms=1000, max_records=1)
-            for partition_records in records.values():
-                for record in partition_records:
-                    request: Any = {}
-                    try:
-                        request = json.loads(record.value.decode("utf-8"))
-                        process_pipeline_request(request, graph, publisher)
-                    except Exception as exc:
-                        logger.exception("Pipeline request failed")
-                        request_pipeline_id = (
-                            request.get("pipeline_id")
-                            if isinstance(request, dict)
-                            else None
-                        )
-                        publisher.publish({
-                            "event_type": "pipeline.failed",
-                            "pipeline_id": request_pipeline_id,
-                            "error": str(exc)[:4000],
-                        })
-                    finally:
-                        consumer.commit(record)
+            message = consumer.poll(1.0)
+            if message is None:
+                continue
+            if message.error():
+                if message.error().code() == KafkaError._PARTITION_EOF:
+                    continue
+                logger.error("Kafka consumer error: %s", message.error())
+                continue
+
+            request = {}
+            try:
+                payload = json.loads(message.value().decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("Kafka request must be a JSON object")
+                request = payload
+                event_type = request.get("event_type")
+                if event_type == "agent_execution.requested":
+                    _process_tracked_execution(request, graph, publisher)
+                elif event_type == "pipeline.requested":
+                    pipeline_id = request.get("pipeline_id") or str(uuid.uuid4())
+                    logger.info("Starting legacy BikeFlow pipeline %s", pipeline_id)
+                    result = graph.invoke(
+                        {
+                            "pipeline_id": pipeline_id,
+                            "requested_at": request.get("requested_at", ""),
+                        }
+                    )
+                    logger.info(
+                        "Pipeline %s finished with status %s",
+                        pipeline_id,
+                        result.get("pipeline_status", "unknown"),
+                    )
+                else:
+                    logger.warning("Ignoring unsupported request event: %s", request.get("event_type"))
+                    consumer.commit(message=message, asynchronous=False)
+                    continue
+
+                consumer.commit(message=message, asynchronous=False)
+
+            except Exception as exc:
+                logger.exception("Pipeline request failed")
+                if request.get("event_type") == "agent_execution.requested":
+                    _mark_execution_failed(request.get("execution_id"), exc)
+                    publisher.publish({
+                        "event_type": "agent_execution.failed",
+                        "execution_id": request.get("execution_id"),
+                        "execution_type": request.get("execution_type"),
+                        "error": str(exc)[:4000],
+                    })
+                else:
+                    publisher.publish({
+                        "event_type": "pipeline.failed",
+                        "pipeline_id": request.get("pipeline_id"),
+                        "error": str(exc)[:4000],
+                    })
+                # Commit the poison/failed request so the service does not
+                # endlessly replay it. Inspect agent_runs and submit a new ID
+                # after correcting the error.
+                try:
+                    consumer.commit(message=message, asynchronous=False)
+                except Exception:
+                    logger.exception("Could not commit failed request offset")
+
     finally:
-        try:
-            consumer.close()
-        finally:
-            publisher.close()
+        consumer.close()
+        publisher.close()
         logger.info("Coordinator worker stopped")
+
+
+def _process_tracked_execution(request, graph, publisher) -> None:
+    execution_id = str(uuid.UUID(request["execution_id"]))
+    execution_type = request["execution_type"]
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE agent_executions
+                SET status = 'running', started_at = CURRENT_TIMESTAMP,
+                    attempts = attempts + 1
+                WHERE execution_id = %s AND status = 'queued'
+                RETURNING execution_type
+                """,
+                (execution_id,),
+            )
+            claimed = cursor.fetchone()
+        conn.commit()
+        if not claimed:
+            logger.info("Skipping duplicate or non-queued execution %s", execution_id)
+            return
+    finally:
+        conn.close()
+
+    if claimed[0] != execution_type:
+        raise ValueError("Execution type does not match the queued database record")
+    logger.info("Starting %s agent execution %s", execution_type, execution_id)
+    if execution_type == "demand":
+        result = execute_demand_agent()
+    elif execution_type == "anomaly":
+        result = execute_anomaly_agent()
+    elif execution_type == "recommendation":
+        result = execute_recommendation_agent()
+    elif execution_type == "workflow":
+        result = graph.invoke(
+            {
+                "pipeline_id": str(execution_id),
+                "requested_at": request.get("requested_at", ""),
+            }
+        )
+    else:
+        raise ValueError(f"Unsupported execution type: {execution_type}")
+
+    result_json = json.dumps(result, default=str)
+    failed = execution_type == "workflow" and result.get("pipeline_status") == "failed"
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE agent_executions
+                SET status = %s, result_summary = %s::JSONB,
+                    completed_at = CURRENT_TIMESTAMP, error_message = %s
+                WHERE execution_id = %s AND status = 'running'
+                """,
+                (
+                    "failed" if failed else "completed",
+                    result_json,
+                    result.get("pipeline_error") if failed else None,
+                    execution_id,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    publisher.publish(
+        {
+            "event_type": "agent_execution.failed" if failed else "agent_execution.completed",
+            "execution_id": str(execution_id),
+            "execution_type": execution_type,
+            "result_summary": result,
+            **({"error": result.get("pipeline_error")} if failed else {}),
+        }
+    )
+    logger.info("Agent execution %s %s", execution_id, "failed" if failed else "completed")
+
+
+def _mark_execution_failed(execution_id, error: Exception) -> None:
+    if not execution_id:
+        return
+    try:
+        parsed_id = str(uuid.UUID(str(execution_id)))
+    except ValueError:
+        logger.error("Cannot persist failure for invalid execution ID %s", execution_id)
+        return
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE agent_executions
+                SET status = 'failed', error_message = %s,
+                    completed_at = CURRENT_TIMESTAMP
+                WHERE execution_id = %s AND status IN ('queued', 'running')
+                """,
+                (str(error)[:4000], parsed_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

@@ -16,9 +16,11 @@ RUN pip install --no-cache-dir -r requirements-agent.txt
 
 # Copies the application components
 COPY agents ./agents
+COPY config ./config
 COPY coordinator ./coordinator
 COPY database ./database
 COPY kafka_integration ./kafka_integration
+COPY utils ./utils
 COPY tests ./tests
 
 CMD ["python", "-u", "-m", "coordinator.worker"]

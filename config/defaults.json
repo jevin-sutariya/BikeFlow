@@ -1,0 +1,55 @@
+{
+  "app": {
+    "app_env": "development",
+    "log_level": "INFO",
+    "operating_mode": "historical",
+    "timezone": "America/New_York"
+  },
+  "database": {
+    "host": "127.0.0.1",
+    "port": 5433,
+    "database": "bikeflow",
+    "user": "postgres",
+    "password": "",
+    "connect_timeout": 10
+  },
+  "kafka": {
+    "bootstrap_servers": "localhost:29092",
+    "request_topic": "bikeflow.pipeline.requests",
+    "event_topic": "bikeflow.agent.events",
+    "coordinator_group": "bikeflow-langgraph-coordinator",
+    "request_timeout_ms": 15000,
+    "enable_idempotence": true,
+    "acks": "all"
+  },
+  "demand": {
+    "forecasting_algorithm": "historical_mean",
+    "min_baseline_samples": 3,
+    "rolling_window_days": 7,
+    "ewma_alpha": 0.2,
+    "time_zone": "America/New_York"
+  },
+  "anomaly": {
+    "anomaly_algorithm": "relative_deviation",
+    "min_absolute_difference": 3.0,
+    "min_relative_deviation": 0.25,
+    "medium_threshold": 0.40,
+    "high_threshold": 0.60,
+    "critical_threshold": 0.80,
+    "time_zone": "America/New_York",
+    "enable_deduplication": true,
+    "anomaly_expiration_days": 30
+  },
+  "recommendation": {
+    "recommendation_strategy": "priority_weighted",
+    "max_distance_km": 2.0,
+    "min_snapshot_stations": 10,
+    "min_flow_pressure": 2.0,
+    "max_bikes_per_recommendation": 10,
+    "max_recommendations": 50,
+    "min_bikes_to_move": 2,
+    "time_zone": "America/New_York",
+    "enable_live_status": false,
+    "enable_nearby_alternatives": false
+  }
+}

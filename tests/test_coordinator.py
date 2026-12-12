@@ -97,6 +97,32 @@ class BikeFlowGraphTests(unittest.TestCase):
             ["agent.failed", "pipeline.failed"],
         )
 
+    def test_invalid_pipeline_id_does_not_run_an_agent(self):
+        def unexpected_runner(**kwargs):
+            self.fail("An agent ran for an invalid pipeline ID")
+
+        graph = build_bikeflow_graph(agent_runners={"demand": unexpected_runner})
+        for pipeline_id in ("", "  ", 123):
+            with self.subTest(pipeline_id=pipeline_id):
+                with self.assertRaisesRegex(ValueError, "pipeline_id"):
+                    graph.invoke({"pipeline_id": pipeline_id})
+
+    def test_recommendation_failure_reports_stage(self):
+        def fail_recommendation(**kwargs):
+            raise ValueError("recommendation failed")
+
+        publisher = EventRecorder()
+        graph = build_bikeflow_graph(publisher, {
+            "demand": lambda **kwargs: {"agent_run_id": "demand-1"},
+            "anomaly": lambda **kwargs: {"agent_run_id": "anomaly-1"},
+            "recommendation": fail_recommendation,
+        })
+        result = graph.invoke({"pipeline_id": "pipeline-3"})
+        self.assertEqual(result["failed_stage"], "recommendation")
+        self.assertEqual(result["pipeline_status"], "failed")
+        self.assertEqual(publisher.events[-1]["event_type"], "pipeline.failed")
+        self.assertEqual(publisher.events[-1]["failed_stage"], "recommendation")
+
 
 if __name__ == "__main__":
     unittest.main()
