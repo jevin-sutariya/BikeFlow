@@ -1,3 +1,13 @@
+"""BikeFlow Analytics and Distributed Systems Dashboard.
+
+Responsible for:
+1. Displaying historical station activity.
+2. Visualizing bike redistribution recommendations.
+3. Monitoring Kafka brokers, topics and partitions.
+4. Displaying consumer groups, offsets and lag.
+5. Tracking workflow and agent execution events.
+"""
+
 import os
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
@@ -5,7 +15,6 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import requests
 import streamlit as st
-
 # ============================================================
 # CONFIGURATION
 # ============================================================
@@ -302,7 +311,880 @@ def get_api_data(
     response.raise_for_status()
     return response.json()
 
+# ============================================================
+# KAFKA MONITORING
+# ============================================================
 
+
+# Refreshes Kafka monitoring every five seconds
+@st.fragment(run_every="5s")
+def render_kafka_monitoring():
+    # Displays the monitoring page heading
+    st.markdown(
+        '<div class="page-heading">'
+        "Kafka & Distributed Systems Monitoring"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        '<div class="page-subtitle">'
+        "Monitor Kafka infrastructure, consumer recovery, "
+        "partition distribution and agent communication."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    # Provides manual refresh control
+    refresh_col, note_col = st.columns([1, 3])
+
+    with refresh_col:
+        st.button(
+            "Refresh Kafka Monitoring",
+            key="refresh_kafka",
+            type="primary",
+        )
+
+    with note_col:
+       st.caption(
+            "Monitoring information is retrieved directly "
+            "from Kafka through the BikeFlow API. "
+            "Automatically refreshes every 5 seconds."
+        )
+
+    # Retrieves broker availability
+    try:
+        status = get_api_data("/kafka/status")
+
+    except requests.RequestException as exc:
+        st.error(f"Unable to connect to the BikeFlow API: {exc}")
+        return
+
+    # Displays broker availability independently
+    if status["status"] != "online":
+        st.error("Kafka broker is currently unavailable.")
+
+        st.caption(
+            "Historical station activity and stored recommendations "
+            "remain accessible through PostgreSQL if the database "
+            "and API are available."
+        )
+
+        st.caption(
+            f"Last checked: {status.get('checked_at', 'Unknown')}"
+        )
+
+        return
+
+    st.success("Kafka broker is online.")
+
+    # Retrieves monitoring information
+    monitoring_data = {}
+
+    endpoints = {
+        "topics": "/kafka/topics",
+        "groups": "/kafka/consumer-groups",
+        "events": "/kafka/events",
+    }
+
+    with st.spinner("Retrieving Kafka monitoring information..."):
+        for name, endpoint in endpoints.items():
+            try:
+                params = {"limit": 50} if name == "events" else None
+
+                monitoring_data[name] = get_api_data(
+                    endpoint,
+                    params,
+                )
+
+            except requests.RequestException:
+                monitoring_data[name] = None
+
+                st.warning(
+                    f"Kafka {name} information is unavailable."
+                )
+
+    topics = monitoring_data["topics"]
+    groups = monitoring_data["groups"]
+    events = monitoring_data["events"]
+
+    # Calculates the number of active consumers
+    active_consumers = (
+        sum(
+            group["active_consumers"]
+            for group in groups["items"]
+        )
+        if groups is not None
+        else "Unavailable"
+    )
+
+    # ========================================================
+    # INFRASTRUCTURE OVERVIEW
+    # ========================================================
+
+    st.markdown(
+        '<div class="section-heading">'
+        "Kafka Infrastructure Overview"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    kpi1, kpi2, kpi3 = st.columns(3)
+
+    with kpi1:
+        st.metric("Broker Status", "Online")
+
+    with kpi2:
+        st.metric(
+            "Active Brokers",
+            status.get("broker_count", "Unknown"),
+        )
+
+    with kpi3:
+        st.metric(
+            "Kafka Topics",
+            status.get("topic_count", "Unknown"),
+        )
+
+    kpi4, kpi5, kpi6 = st.columns(3)
+
+    with kpi4:
+        st.metric(
+            "Total Partitions",
+            topics["total_partitions"]
+            if topics is not None
+            else "Unavailable",
+        )
+
+    with kpi5:
+        st.metric(
+            "Consumer Groups",
+            groups["count"]
+            if groups is not None
+            else "Unavailable",
+        )
+
+    with kpi6:
+        st.metric(
+            "Active Consumers",
+            active_consumers,
+        )
+
+    with st.expander("Kafka Cluster Information"):
+        st.write(
+            "Cluster ID:",
+            status.get("cluster_id"),
+        )
+
+        st.write(
+            "Bootstrap Servers:",
+            status.get("bootstrap_servers"),
+        )
+
+        st.write(
+            "Last Checked:",
+            status.get("checked_at"),
+        )
+
+    # ========================================================
+    # MONITORING TABS
+    # ========================================================
+
+    topic_tab, consumer_tab, recovery_tab, workflow_tab = st.tabs(
+        [
+            "Topics & Partitions",
+            "Consumer Groups",
+            "Offsets & Recovery",
+            "Workflow Events",
+        ]
+    )
+
+    # ========================================================
+    # TOPICS AND PARTITIONS
+    # ========================================================
+
+    with topic_tab:
+
+        st.markdown("### Kafka Topics")
+
+        st.caption(
+            "Displays topic configuration, partition leaders "
+            "and replication information."
+        )
+
+        if topics is None:
+            st.warning("Topic information is unavailable.")
+
+        elif not topics["items"]:
+            st.info("No BikeFlow topics were found.")
+
+        else:
+            topic_rows = []
+
+            # Prepares the topic overview
+            for topic in topics["items"]:
+                topic_rows.append({
+                    "Topic": topic["topic"],
+                    "Partitions": topic["partition_count"],
+                })
+
+            topic_frame = pd.DataFrame(topic_rows)
+
+            st.dataframe(
+                topic_frame,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            # Visualizes partition distribution
+            st.markdown("**Partitions per Topic**")
+
+            st.bar_chart(
+                topic_frame.set_index("Topic")["Partitions"],
+                color="#6C9BD2",
+            )
+
+            selected_topic = st.selectbox(
+                "Inspect Kafka Topic",
+                [
+                    topic["topic"]
+                    for topic in topics["items"]
+                ],
+                key="kafka_topic_selector",
+            )
+
+            topic_details = next(
+                topic
+                for topic in topics["items"]
+                if topic["topic"] == selected_topic
+            )
+
+            partition_rows = []
+
+            # Prepares partition and replication details
+            for partition in topic_details["partitions"]:
+                partition_rows.append({
+                    "Partition": partition["partition"],
+                    "Leader": partition["leader"],
+                    "Replicas": ", ".join(
+                        map(str, partition["replicas"])
+                    ),
+                    "In-Sync Replicas": ", ".join(
+                        map(str, partition["in_sync_replicas"])
+                    ),
+                    "Replication Factor": partition[
+                        "replication_factor"
+                    ],
+                    "Offline Replicas": ", ".join(
+                        map(str, partition["offline_replicas"])
+                    ),
+                    "Status": (
+                        "Healthy"
+                        if partition["error_code"] == 0
+                        and partition["leader"] >= 0
+                        and not partition["offline_replicas"]
+                        and len(partition["in_sync_replicas"])
+                        == partition["replication_factor"]
+                        else "Check Required"
+                    ),
+                })
+
+            st.markdown("**Partition Details**")
+
+            st.dataframe(
+                pd.DataFrame(partition_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            if any(
+                partition["replication_factor"] == 1
+                for partition in topic_details["partitions"]
+            ):
+                st.info(
+                    "This topic uses a replication factor of 1. "
+                    "Messages can persist across broker restarts, "
+                    "but broker-level high availability is not provided."
+                )
+
+    # ========================================================
+    # CONSUMER GROUPS
+    # ========================================================
+
+    with consumer_tab:
+
+        st.markdown("### Consumer Group Monitoring")
+
+        st.caption(
+            "Displays consumer membership and partition assignments "
+            "used to distribute Kafka workloads."
+        )
+
+        if groups is None:
+            st.warning("Consumer group information is unavailable.")
+
+        elif not groups["items"]:
+            st.info("No BikeFlow consumer groups were found.")
+
+        else:
+            group_rows = []
+
+            # Prepares consumer group statistics
+            for group in groups["items"]:
+                group_rows.append({
+                    "Consumer Group": group["group_id"],
+                    "State": group["state"],
+                    "Active Consumers": group["active_consumers"],
+                    "Assigned Partitions": group[
+                        "assigned_partition_count"
+                    ],
+                    "Total Partitions": group["total_partitions"],
+                    "Known Lag": group["known_lag"],
+                    "Unknown Lag Partitions": group[
+                        "unknown_lag_partitions"
+                    ],
+                })
+
+            st.dataframe(
+                pd.DataFrame(group_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            selected_group = st.selectbox(
+                "Inspect Consumer Group",
+                [
+                    group["group_id"]
+                    for group in groups["items"]
+                ],
+                key="kafka_consumer_selector",
+            )
+
+            group_details = next(
+                group
+                for group in groups["items"]
+                if group["group_id"] == selected_group
+            )
+
+            group_kpi1, group_kpi2, group_kpi3 = st.columns(3)
+
+            with group_kpi1:
+                st.metric(
+                    "Group State",
+                    group_details["state"],
+                )
+
+            with group_kpi2:
+                st.metric(
+                    "Active Consumers",
+                    group_details["active_consumers"],
+                )
+
+            with group_kpi3:
+                st.metric(
+                    "Assigned Partitions",
+                    group_details["assigned_partition_count"],
+                )
+
+            # Displays active consumer membership
+            if not group_details["members"]:
+                st.info(
+                    "This consumer group currently has no active "
+                    "members. Its committed offsets remain stored "
+                    "in Kafka while retained by the broker."
+                )
+
+            else:
+                member_rows = []
+                assignment_rows = []
+
+                for member in group_details["members"]:
+
+                    member_rows.append({
+                        "Member ID": member["member_id"],
+                        "Client ID": member["client_id"],
+                        "Client Host": member["client_host"],
+                        "Assigned Partitions": member[
+                            "partition_count"
+                        ],
+                    })
+
+                    # Collects each consumer's assigned partitions
+                    for assignment in member["assignments"]:
+                        assignment_rows.append({
+                            "Consumer": member["member_id"],
+                            "Topic": assignment["topic"],
+                            "Partition": assignment["partition"],
+                        })
+
+                st.markdown("**Active Consumer Members**")
+
+                st.dataframe(
+                    pd.DataFrame(member_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                member_frame = pd.DataFrame(member_rows)
+
+                st.markdown("**Consumer Workload Distribution**")
+
+                st.bar_chart(
+                    member_frame.set_index(
+                        "Member ID"
+                    )["Assigned Partitions"],
+                    color="#82B8A5",
+                )
+
+                if assignment_rows:
+                    st.markdown("**Partition Assignments**")
+
+                    st.dataframe(
+                        pd.DataFrame(assignment_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+    # ========================================================
+    # OFFSETS AND FAULT TOLERANCE
+    # ========================================================
+
+    with recovery_tab:
+
+        st.markdown("### Consumer Offsets & Recovery")
+
+        st.caption(
+            "Monitor committed offsets and pending offset ranges "
+            "to observe consumer recovery."
+        )
+
+        if groups is None:
+            st.warning("Consumer offset information is unavailable.")
+
+        elif not groups["items"]:
+            st.info("No consumer groups are available.")
+
+        else:
+            recovery_group = st.selectbox(
+                "Select Consumer Group",
+                [
+                    group["group_id"]
+                    for group in groups["items"]
+                ],
+                key="kafka_recovery_selector",
+            )
+
+            recovery_details = next(
+                group
+                for group in groups["items"]
+                if group["group_id"] == recovery_group
+            )
+
+            recovery_kpi1, recovery_kpi2, recovery_kpi3 = (
+                st.columns(3)
+            )
+
+            with recovery_kpi1:
+                st.metric(
+                    "Known Consumer Lag",
+                    recovery_details["known_lag"],
+                )
+
+            with recovery_kpi2:
+                st.metric(
+                    "Unknown Lag Partitions",
+                    recovery_details["unknown_lag_partitions"],
+                )
+
+            with recovery_kpi3:
+                st.metric(
+                    "Active Consumers",
+                    recovery_details["active_consumers"],
+                )
+
+            if recovery_details["known_lag"] > 0:
+                st.warning(
+                    "Consumer lag detected. Some committed offsets "
+                    "are behind the latest partition offsets."
+                )
+
+            elif recovery_details["unknown_lag_partitions"] > 0:
+                st.info(
+                    "Known lag is zero. Some partitions do not have "
+                    "valid committed offsets, so their lag is unknown."
+                )
+
+            else:
+                st.success(
+                    "All monitored committed offsets are caught up."
+                )
+
+            offset_rows = []
+
+            # Prepares committed and latest offset information
+            for partition in recovery_details["partitions"]:
+                offset_rows.append({
+                    "Topic": partition["topic"],
+                    "Partition": partition["partition"],
+                    "Beginning Offset": partition[
+                        "beginning_offset"
+                    ],
+                    "Committed Offset": partition[
+                        "current_offset"
+                    ],
+                    "Log-End Offset": partition["end_offset"],
+                    "Lag": partition["lag"],
+                    "Assigned": partition["assigned"],
+                })
+
+            if offset_rows:
+                offset_frame = pd.DataFrame(offset_rows)
+
+                # Preserves unknown offsets as missing values
+                for column in [
+                    "Beginning Offset",
+                    "Committed Offset",
+                    "Log-End Offset",
+                    "Lag",
+                ]:
+                    offset_frame[column] = (
+                        offset_frame[column].astype("Int64")
+                    )
+
+                st.markdown("**Partition Offset Details**")
+
+                st.dataframe(
+                    offset_frame,
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                # Visualizes partitions with known lag
+                lag_frame = offset_frame[
+                    offset_frame["Lag"].notna()
+                ].copy()
+
+                if not lag_frame.empty:
+                    lag_frame["Topic Partition"] = (
+                        lag_frame["Topic"]
+                        + " / P"
+                        + lag_frame["Partition"].astype(str)
+                    )
+
+                    st.markdown("**Committed vs Log-End Offsets**")
+
+                    st.bar_chart(
+                        lag_frame.set_index("Topic Partition")[
+                            [
+                                "Committed Offset",
+                                "Log-End Offset",
+                            ]
+                        ],
+                        color=["#82B8A5", "#6C9BD2"],
+                        stack=False,
+                    )
+
+                    st.markdown("**Consumer Lag per Partition**")
+
+                    st.bar_chart(
+                        lag_frame.set_index(
+                            "Topic Partition"
+                        )["Lag"],
+                        color="#D99595",
+                    )
+
+            else:
+                st.info(
+                    "No partition offset information is available."
+                )
+
+            with st.expander("Recovery Information"):
+                st.markdown(
+                    """
+                    **Beginning Offset:** Earliest retained offset.
+
+                    **Committed Offset:** Next offset recorded for
+                    the consumer group.
+
+                    **Log-End Offset:** Next offset at the end
+                    of the partition.
+
+                    **Consumer Lag:** Log-end offset minus committed
+                    offset, when both are valid.
+
+                    **Recovery:** A restarted consumer can resume
+                    from its previously committed offset.
+
+                    Missing committed offsets are displayed as
+                    unknown rather than zero.
+                    """
+                )
+
+    # ========================================================
+    # WORKFLOW AND AGENT EVENTS
+    # ========================================================
+
+    with workflow_tab:
+
+        st.markdown("### Workflow Execution History")
+
+        st.caption(
+            "Displays historical agent and pipeline events "
+            "retrieved directly from Kafka."
+        )
+
+        if events is None:
+            st.warning("Workflow event information is unavailable.")
+
+        else:
+            if events.get("partial"):
+                st.warning(
+                    "Only part of the requested Kafka event "
+                    "snapshot could be retrieved."
+                )
+
+            # Controls visibility of known synthetic test events
+            show_test_events = st.checkbox(
+                "Include synthetic test events",
+                value=False,
+                key="kafka_show_test_events",
+            )
+
+            event_items = []
+
+            for item in events["items"]:
+                payload = item.get("event")
+
+                if not isinstance(payload, dict):
+                    continue
+
+                pipeline_id = payload.get("pipeline_id") or ""
+
+                if (
+                    not show_test_events
+                    and pipeline_id.startswith("test-")
+                ):
+                    continue
+
+                event_items.append(item)
+
+            # Retrieves pipeline identifiers
+            pipeline_ids = list(dict.fromkeys(
+                item["event"]["pipeline_id"]
+                for item in event_items
+                if item["event"].get("pipeline_id")
+            ))
+
+            if not pipeline_ids:
+                st.info("No workflow events are currently available.")
+
+            else:
+                selected_pipeline = st.selectbox(
+                    "Select Pipeline Execution",
+                    pipeline_ids,
+                    key="kafka_pipeline_selector",
+                )
+
+                pipeline_events = [
+                    item
+                    for item in event_items
+                    if item["event"].get("pipeline_id")
+                    == selected_pipeline
+                ]
+
+                # Orders events chronologically
+                pipeline_events.sort(
+                    key=lambda item: (
+                        item.get("timestamp") or "",
+                        item["partition"],
+                        item["offset"],
+                    )
+                )
+
+                pipeline_status = "Unknown"
+                stage_events = {}
+
+                # Derives execution status from available events
+                for item in pipeline_events:
+                    payload = item["event"]
+                    event_type = payload.get("event_type")
+                    stage = payload.get("stage")
+
+                    if event_type == "pipeline.started":
+                        pipeline_status = "Running"
+
+                    elif event_type == "pipeline.completed":
+                        pipeline_status = "Completed"
+
+                    elif event_type == "pipeline.failed":
+                        pipeline_status = "Failed"
+
+                    if stage and event_type in {
+                        "agent.started",
+                        "agent.completed",
+                        "agent.failed",
+                    }:
+                        stage_events[stage] = payload
+
+                workflow_kpi1, workflow_kpi2 = st.columns(2)
+
+                with workflow_kpi1:
+                    st.metric(
+                        "Pipeline Status",
+                        pipeline_status,
+                    )
+
+                with workflow_kpi2:
+                    st.metric(
+                        "Retrieved Workflow Events",
+                        len(pipeline_events),
+                    )
+
+                st.caption(
+                    f"Pipeline ID: {selected_pipeline}"
+                )
+
+                st.markdown("**Agent Execution Progress**")
+
+                stages = [
+                    ("demand", "Demand Agent"),
+                    ("anomaly", "Anomaly Agent"),
+                    ("recommendation", "Recommendation Agent"),
+                ]
+
+                agent_columns = st.columns(3)
+
+                # Displays the latest observed event for each agent
+                for column, (stage, agent_name) in zip(
+                    agent_columns,
+                    stages,
+                ):
+                    with column:
+                        with st.container(border=True):
+
+                            st.markdown(f"**{agent_name}**")
+
+                            payload = stage_events.get(stage)
+
+                            if payload is None:
+                                st.info("No event observed")
+                                continue
+
+                            event_type = payload.get("event_type")
+                            summary = (
+                                payload.get("result_summary") or {}
+                            )
+
+                            if event_type == "agent.completed":
+                                st.success("Completed")
+
+                            elif event_type == "agent.failed":
+                                st.error("Failed")
+
+                            elif event_type == "agent.started":
+                                st.info("Started")
+
+                            if stage == "demand":
+                                value = summary.get("records_updated")
+
+                                if value is not None:
+                                    st.metric(
+                                        "Records Updated",
+                                        f"{value:,}",
+                                    )
+
+                            elif stage == "anomaly":
+                                value = summary.get(
+                                    "anomalies_detected"
+                                )
+
+                                if value is not None:
+                                    st.metric(
+                                        "Anomalies Detected",
+                                        f"{value:,}",
+                                    )
+
+                                evaluated = summary.get(
+                                    "total_metrics_evaluated"
+                                )
+
+                                if evaluated is not None:
+                                    st.caption(
+                                        f"{evaluated:,} metrics evaluated"
+                                    )
+
+                            elif stage == "recommendation":
+                                value = summary.get(
+                                    "recommendations_created"
+                                )
+
+                                if value is not None:
+                                    st.metric(
+                                        "Recommendations",
+                                        f"{value:,}",
+                                    )
+
+                # Displays workflow event history
+                st.markdown("**Kafka Event Timeline**")
+
+                timeline_rows = []
+
+                for item in pipeline_events:
+                    payload = item["event"]
+
+                    timeline_rows.append({
+                        "Timestamp (UTC)": item["timestamp"],
+                        "Event": payload.get("event_type"),
+                        "Agent": payload.get("stage") or "Pipeline",
+                        "Topic": item["topic"],
+                        "Partition": item["partition"],
+                        "Offset": item["offset"],
+                    })
+
+                st.dataframe(
+                    pd.DataFrame(timeline_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                # Provides access to original Kafka event payloads
+                st.markdown("**Kafka Message Details**")
+
+                for item in pipeline_events:
+                    payload = item["event"]
+
+                    event_label = (
+                        f"{payload.get('event_type', 'Unknown')} | "
+                        f"{payload.get('stage') or 'Pipeline'} | "
+                        f"P{item['partition']} | "
+                        f"Offset {item['offset']}"
+                    )
+
+                    with st.expander(event_label):
+                        st.json(payload)
+
+                st.download_button(
+                    "Download Workflow Events CSV",
+                    data=pd.DataFrame(
+                        timeline_rows
+                    ).to_csv(index=False).encode("utf-8"),
+                    file_name="bikeflow_workflow_events.csv",
+                    mime="text/csv",
+                    key="download_kafka_events",
+                )
+
+    # Displays the monitoring page footer
+    st.markdown(
+        """
+        <div class="footer">
+            BIKEFLOW &nbsp; · &nbsp;
+            DISTRIBUTED SYSTEMS MONITORING
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+# ============================================================
 # ============================================================
 # HEADER
 # ============================================================
@@ -317,15 +1199,45 @@ st.markdown(
             INTELLIGENT BIKE-SHARING ANALYTICS
         </div>
     </div>
+    """,
+    unsafe_allow_html=True,
+)
 
+
+# ============================================================
+# DASHBOARD NAVIGATION
+# ============================================================
+
+selected_page = st.radio(
+    "Dashboard Navigation",
+    [
+        "Station Activity",
+        "Kafka Monitoring",
+    ],
+    horizontal=True,
+    label_visibility="collapsed",
+    key="dashboard_navigation",
+)
+
+st.divider()
+
+# Displays Kafka monitoring independently of station filters
+if selected_page == "Kafka Monitoring":
+    render_kafka_monitoring()
+    st.stop()
+
+
+# Displays the station activity page heading
+st.markdown(
+    """
     <div class="page-heading">Station Activity</div>
+
     <div class="page-subtitle">
         Monitor historical demand, returns and station movement.
     </div>
     """,
     unsafe_allow_html=True,
 )
-
 
 # ============================================================
 # LOAD FILTER OPTIONS
@@ -472,6 +1384,50 @@ except requests.RequestException as exc:
 
 
 metrics = metric_response["items"]
+
+# ============================================================
+# KAFKA STATION ACTIVITY INTEGRATION
+# ============================================================
+
+# Publishes historical activity when the filters are applied
+if submitted and metrics:
+
+    kafka_payload = {
+        "limit": min(len(metrics), 1000),
+        "station_id": selected_station_id,
+        "start_at": f"{start_date.isoformat()}T00:00:00+00:00",
+        "end_at": (
+            f"{(end_date + timedelta(days=1)).isoformat()}"
+            "T00:00:00+00:00"
+        ),
+    }
+
+    try:
+        with st.spinner("Publishing station activity to Kafka..."):
+
+            kafka_response = requests.post(
+                f"{API_BASE_URL}/kafka/station-activity/publish",
+                json=kafka_payload,
+                timeout=120,
+            )
+
+            kafka_response.raise_for_status()
+
+            kafka_result = kafka_response.json()
+
+        # Stores the latest publishing result
+        st.session_state.latest_kafka_batch = kafka_result
+
+        st.success(
+            f"Kafka: {kafka_result['messages_published']:,} "
+            "station activity events published successfully."
+        )
+
+    except requests.RequestException as exc:
+        st.warning(
+            f"Station activity loaded, but Kafka publishing "
+            f"could not be confirmed: {exc}"
+        )
 
 if not metrics:
     st.info("No activity was found for the selected filters.")

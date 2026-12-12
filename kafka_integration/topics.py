@@ -27,6 +27,11 @@ RECOMMENDATION_TOPIC = os.getenv(
     "KAFKA_RECOMMENDATION_TOPIC", "bikeflow.recommendations"
 )
 
+# Defines the historical station activity topic
+STATION_ACTIVITY_TOPIC = os.getenv(
+    "KAFKA_STATION_ACTIVITY_TOPIC", "bikeflow.station.activity"
+)
+
 # Defines the development testing topics
 TEST_DEMAND_TOPIC = "bikeflow.demand"
 TEST_ANOMALY_TOPIC = "bikeflow.anomaly"
@@ -54,6 +59,7 @@ def create_topics():
             REQUEST_TOPIC,
             EVENT_TOPIC,
             RECOMMENDATION_TOPIC,
+            STATION_ACTIVITY_TOPIC,
             TEST_DEMAND_TOPIC,
             TEST_ANOMALY_TOPIC,
             TEST_RECOMMENDATION_TOPIC,

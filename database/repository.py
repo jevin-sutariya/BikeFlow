@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data" / "processed"
 
 BATCH_SIZE = 1000
-NY_TIMEZONE = ZoneInfo("America/New_York")
+#NY_TIMEZONE = ZoneInfo("America/New_York")
+UTC_TIMEZONE = ZoneInfo("UTC")
 
 def load_stations(conn):
     path = DATA_DIR / "stations"
@@ -91,7 +92,8 @@ def load_hourly_metrics(conn):
 
                 records.append((
                     row["station_id"],
-                    row["bucket_start"].replace(tzinfo=NY_TIMEZONE),
+                    #row["bucket_start"].replace(tzinfo=NY_TIMEZONE),
+                    row["bucket_start"].replace(tzinfo=UTC_TIMEZONE),
                     row["pickup_count"],
                     row["return_count"],
                     row["net_flow"]
