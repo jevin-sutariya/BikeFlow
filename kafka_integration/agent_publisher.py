@@ -12,7 +12,7 @@ import logging
 
 from kafka_integration.events import create_event
 from kafka_integration.producer import BikeFlowProducer
-from kafka_integration.topics import EVENT_TOPIC, RECOMMENDATION_TOPIC
+from kafka_integration.topics import EVENT_TOPIC, RECOMMENDATION_TOPIC, REQUEST_TOPIC
 
 logger = logging.getLogger(__name__)
 
@@ -49,17 +49,32 @@ class KafkaEventPublisher:
 
             return False
 
-    def publish_recommendation(self, recommendation, pipeline_id, agent_run_id):
+    def publish_request(self, request):
+        try:
+            self.producer.publish(
+                topic=REQUEST_TOPIC,
+                message=request,
+                key=request["execution_id"],
+            )
+            return True
+        except Exception:
+            logger.exception("Could not publish workflow request")
+            return False
+
+    def publish_recommendation(
+        self, recommendation, pipeline_id, agent_run_id, *, event_id=None
+    ):
         try:
             # Creates a standardized recommendation event
-            event_data = create_event(
-                {
-                    "event_type": "recommendation.generated",
-                    "pipeline_id": pipeline_id,
-                    "agent_run_id": agent_run_id,
-                    "recommendation": recommendation,
-                }
-            )
+            event = {
+                "event_type": "recommendation.generated",
+                "pipeline_id": pipeline_id,
+                "agent_run_id": agent_run_id,
+                "recommendation": recommendation,
+            }
+            if event_id is not None:
+                event["event_id"] = event_id
+            event_data = create_event(event)
 
             # Uses recommendation ID as the Kafka message key
             key = str(recommendation["recommendation_id"])

@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS station_hourly_metrics (
     expected_returns DOUBLE PRECISION,
 
     forecast_method TEXT,
+    baseline_confidence TEXT NOT NULL DEFAULT 'standard'
+        CHECK (baseline_confidence IN ('standard', 'low', 'none')),
 
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
 
@@ -150,6 +152,8 @@ CREATE TABLE IF NOT EXISTS recommendations (
 CREATE TABLE IF NOT EXISTS agent_runs (
     agent_run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 
+    pipeline_id TEXT,
+
     agent_name TEXT NOT NULL
         CHECK (agent_name IN (
             'demand',
@@ -178,6 +182,10 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     completed_at TIMESTAMPTZ
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_pipeline_agent
+    ON agent_runs (pipeline_id, agent_name)
+    WHERE pipeline_id IS NOT NULL;
+
 -- Lifecycle state is separate from the per-run anomaly observation history.
 CREATE TABLE IF NOT EXISTS anomaly_lifecycles (
     anomaly_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -202,6 +210,7 @@ CREATE TABLE IF NOT EXISTS agent_executions (
     execution_type TEXT NOT NULL CHECK (
         execution_type IN ('demand', 'anomaly', 'recommendation', 'workflow')
     ),
+    target_date DATE,
     status TEXT NOT NULL DEFAULT 'queued' CHECK (
         status IN ('queued', 'running', 'completed', 'failed')
     ),
@@ -210,6 +219,40 @@ CREATE TABLE IF NOT EXISTS agent_executions (
     error_message TEXT,
     started_at TIMESTAMPTZ,
     completed_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS workflow_request_outbox (
+    execution_id UUID PRIMARY KEY REFERENCES agent_executions(execution_id),
+    payload JSONB NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'published')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    published_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS recommendation_outbox (
+    outbox_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    recommendation_id BIGINT NOT NULL
+        REFERENCES recommendations(recommendation_id),
+    pipeline_id TEXT NOT NULL,
+    agent_run_id UUID NOT NULL REFERENCES agent_runs(agent_run_id),
+    payload JSONB NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'published')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    published_at TIMESTAMPTZ,
+    UNIQUE (recommendation_id, pipeline_id)
+);
+
+CREATE TABLE IF NOT EXISTS recommendation_run_items (
+    agent_run_id UUID NOT NULL REFERENCES agent_runs(agent_run_id),
+    recommendation_id BIGINT NOT NULL
+        REFERENCES recommendations(recommendation_id),
+    PRIMARY KEY (agent_run_id, recommendation_id)
 );
 
 

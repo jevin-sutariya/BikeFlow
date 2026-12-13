@@ -303,6 +303,16 @@ def get_api_data(
     return response.json()
 
 
+def post_api_data(path: str, payload: dict) -> Any:
+    response = requests.post(
+        f"{API_BASE_URL}{path}",
+        json=payload,
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
 # ============================================================
 # HEADER
 # ============================================================
@@ -576,6 +586,71 @@ st.markdown(
 
 if "show_recommendations" not in st.session_state:
     st.session_state.show_recommendations = False
+
+with st.container(border=True):
+    recommendation_date = st.date_input(
+        "Recommendation date (UTC)",
+        value=end_date,
+        min_value=start_available,
+        max_value=end_available,
+        key="recommendation_target_date",
+    )
+    if st.button(
+        "Generate recommendations for this date",
+        key="generate_recommendations",
+        type="primary",
+    ):
+        try:
+            workflow = post_api_data(
+                "/workflows", {"target_date": recommendation_date.isoformat()}
+            )
+            st.session_state.workflow_execution_id = workflow["execution_id"]
+            st.session_state.show_recommendations = True
+            st.rerun()
+        except requests.RequestException as exc:
+            st.error(f"Unable to start recommendation workflow: {exc}")
+
+workflow_status = None
+execution_id = st.session_state.get("workflow_execution_id")
+if execution_id:
+    try:
+        workflow_status = get_api_data(f"/workflows/{execution_id}")
+        st.caption(
+            f"Workflow {execution_id} — {workflow_status['status']} "
+            f"(attempt {workflow_status['attempts']})"
+        )
+        if workflow_status["status"] == "queued":
+            st.info("Workflow queued; waiting for the coordinator to start it.")
+            if workflow_status.get("error_message"):
+                st.warning(workflow_status["error_message"])
+        elif workflow_status["status"] == "running":
+            st.info("The workflow is running. Refresh to check for results.")
+        elif workflow_status["status"] == "failed":
+            st.error(workflow_status.get("error_message") or "Workflow failed.")
+            if st.button("Retry failed workflow", key="retry_workflow"):
+                try:
+                    post_api_data(f"/workflows/{execution_id}/retry", {})
+                    st.rerun()
+                except requests.RequestException as exc:
+                    st.error(f"Unable to retry workflow: {exc}")
+        elif workflow_status["status"] == "completed":
+            recommendation_result = (
+                (workflow_status.get("result_summary") or {}).get(
+                    "recommendation_result"
+                )
+                or {}
+            )
+            snapshot_time = recommendation_result.get("snapshot_time")
+            st.success(
+                "Workflow completed. Recommendations below are for "
+                f"{workflow_status['target_date']}"
+                + (f" at {snapshot_time} UTC." if snapshot_time else ".")
+            )
+        if st.button("Refresh workflow status", key="refresh_workflow_status"):
+            st.rerun()
+    except requests.RequestException as exc:
+        st.error(f"Unable to load workflow status: {exc}")
+
 button_color = "#82B8A5" if st.session_state.show_recommendations else "#6C9BD2"
 
 st.markdown(
@@ -608,176 +683,149 @@ if not st.session_state.show_recommendations:
 
 # Fetch and display recommendations only after button click
 if st.session_state.show_recommendations:
-
     try:
-        with st.spinner("Loading redistribution recommendations..."):
-            recommendation_response = get_api_data(
-                "/recommendations",
-                {"limit": 1000},
-            )
-
-        recommendations = recommendation_response["items"]
-        recommendation_frame = pd.DataFrame(recommendations)
-
-        if recommendation_frame.empty:
-            st.info("No redistribution recommendations are currently available.")
-
+        if workflow_status and workflow_status["status"] in {"queued", "running"}:
+            st.info("Recommendations will appear here when the workflow completes.")
+        elif workflow_status and workflow_status["status"] == "failed":
+            pass
         else:
-            if any(
-                (recommendation.get("evidence") or {}).get("signal_basis")
-                == "historical_flow_only"
-                for recommendation in recommendations
-            ):
-                st.warning(
-                    "Lower-confidence recommendations use historical flow only. "
-                    "Live bike and dock availability has not been verified."
-                )
-            # Overall recommendation counts
-            priority_counts = recommendation_frame["priority"].value_counts().to_dict()
-
-            total_recommendations = len(recommendation_frame)
-            critical_count = priority_counts.get("critical", 0)
-            high_count = priority_counts.get("high", 0)
-            medium_count = priority_counts.get("medium", 0)
-            low_count = priority_counts.get("low", 0)
-
-            rec_kpi1, rec_kpi2, rec_kpi3, rec_kpi4 = st.columns(4)
-
-            with rec_kpi1:
-                st.metric(
-                    "Total Recommendations",
-                    total_recommendations,
+            recommendation_params = {"limit": 1000}
+            if workflow_status and workflow_status["status"] == "completed":
+                recommendation_params["execution_id"] = execution_id
+            with st.spinner("Loading redistribution recommendations..."):
+                recommendation_response = get_api_data(
+                    "/recommendations",
+                    recommendation_params,
                 )
 
-            with rec_kpi2:
-                st.metric(
-                    "Critical Priority",
-                    critical_count,
-                )
+            recommendations = recommendation_response["items"]
+            recommendation_frame = pd.DataFrame(recommendations)
 
-            with rec_kpi3:
-                st.metric(
-                    "High Priority",
-                    high_count,
-                )
-
-            with rec_kpi4:
-                st.metric(
-                    "Medium Priority",
-                    medium_count,
-                )
-
-            # Recommendation filters
-            st.markdown("**Filter Recommendations**")
-
-            filter_col1, filter_col2 = st.columns(2)
-
-            with filter_col1:
-                selected_priority = st.selectbox(
-                    "Priority",
-                    ["All priorities", "critical", "high", "medium", "low"],
-                    key="recommendation_priority_filter",
-                )
-
-            with filter_col2:
-                selected_status = st.selectbox(
-                    "Status",
-                    [
-                        "All statuses",
-                        "pending",
-                        "accepted",
-                        "rejected",
-                        "completed",
-                    ],
-                    key="recommendation_status_filter",
-                )
-
-            filtered_recommendations = recommendation_frame.copy()
-
-            if selected_priority != "All priorities":
-                filtered_recommendations = filtered_recommendations[
-                    filtered_recommendations["priority"] == selected_priority
-                ]
-
-            if selected_status != "All statuses":
-                filtered_recommendations = filtered_recommendations[
-                    filtered_recommendations["status"] == selected_status
-                ]
-
-            st.caption(
-                f"Showing {len(filtered_recommendations):,} of "
-                f"{total_recommendations:,} recommendations"
-            )
-
-            # Prepare recommendation table
-            if filtered_recommendations.empty:
-                st.info("No recommendations match the selected filters.")
-
+            if recommendation_frame.empty:
+                st.info("No redistribution recommendations are available for this run.")
             else:
-                display_recommendations = filtered_recommendations[
-                    [
-                        "source_station_name",
-                        "source_station_id",
-                        "target_station_name",
-                        "target_station_id",
-                        "suggested_bike_count",
-                        "priority_score",
-                        "priority",
-                        "status",
-                        "explanation",
+                if any(
+                    (recommendation.get("evidence") or {}).get("signal_basis")
+                    == "historical_flow_only"
+                    for recommendation in recommendations
+                ):
+                    st.warning(
+                        "Lower-confidence recommendations use historical flow only. "
+                        "Live bike and dock availability has not been verified."
+                    )
+
+                priority_counts = recommendation_frame["priority"].value_counts().to_dict()
+                total_recommendations = len(recommendation_frame)
+                rec_kpi1, rec_kpi2, rec_kpi3, rec_kpi4 = st.columns(4)
+                for column, label, priority in zip(
+                    (rec_kpi1, rec_kpi2, rec_kpi3, rec_kpi4),
+                    ("Total Recommendations", "Critical Priority", "High Priority", "Medium Priority"),
+                    (None, "critical", "high", "medium"),
+                ):
+                    with column:
+                        st.metric(
+                            label,
+                            total_recommendations
+                            if priority is None
+                            else priority_counts.get(priority, 0),
+                        )
+
+                st.markdown("**Filter Recommendations**")
+                filter_col1, filter_col2 = st.columns(2)
+                with filter_col1:
+                    selected_priority = st.selectbox(
+                        "Priority",
+                        ["All priorities", "critical", "high", "medium", "low"],
+                        key="recommendation_priority_filter",
+                    )
+                with filter_col2:
+                    selected_status = st.selectbox(
+                        "Status",
+                        [
+                            "All statuses",
+                            "pending",
+                            "accepted",
+                            "rejected",
+                            "completed",
+                        ],
+                        key="recommendation_status_filter",
+                    )
+                filtered_recommendations = recommendation_frame.copy()
+                if selected_priority != "All priorities":
+                    filtered_recommendations = filtered_recommendations[
+                        filtered_recommendations["priority"] == selected_priority
                     ]
-                ].copy()
 
-                display_recommendations = display_recommendations.rename(
-                    columns={
-                        "source_station_name": "Source Station",
-                        "source_station_id": "Source ID",
-                        "target_station_name": "Target Station",
-                        "target_station_id": "Target ID",
-                        "suggested_bike_count": "Bikes to Move",
-                        "priority_score": "Priority Score",
-                        "priority": "Priority",
-                        "status": "Status",
-                        "explanation": "Explanation",
-                    }
+                if selected_status != "All statuses":
+                    filtered_recommendations = filtered_recommendations[
+                        filtered_recommendations["status"] == selected_status
+                    ]
+                st.caption(
+                    f"Showing {len(filtered_recommendations):,} of "
+                    f"{total_recommendations:,} recommendations"
                 )
-
-                display_recommendations["Source Station"] = display_recommendations[
-                    "Source Station"
-                ].fillna("Unknown")
-
-                display_recommendations["Target Station"] = display_recommendations[
-                    "Target Station"
-                ].fillna("Unknown")
-
-                with st.container(border=True):
-                    st.dataframe(
-                        display_recommendations,
-                        use_container_width=True,
-                        hide_index=True,
-                        height=420,
-                        column_config={
-                            "Bikes to Move": st.column_config.NumberColumn(
-                                format="%d",
-                            ),
-                            "Priority Score": st.column_config.NumberColumn(
-                                format="%.1f",
-                            ),
-                            "Explanation": st.column_config.TextColumn(
-                                width="large",
-                            ),
-                        },
+                if filtered_recommendations.empty:
+                    st.info("No recommendations match the selected filters.")
+                else:
+                    display_recommendations = filtered_recommendations[
+                        [
+                            "source_station_name",
+                            "source_station_id",
+                            "target_station_name",
+                            "target_station_id",
+                            "suggested_bike_count",
+                            "priority_score",
+                            "priority",
+                            "status",
+                            "explanation",
+                        ]
+                    ].copy()
+                    display_recommendations = display_recommendations.rename(
+                        columns={
+                            "source_station_name": "Source Station",
+                            "source_station_id": "Source ID",
+                            "target_station_name": "Target Station",
+                            "target_station_id": "Target ID",
+                            "suggested_bike_count": "Bikes to Move",
+                            "priority_score": "Priority Score",
+                            "priority": "Priority",
+                            "status": "Status",
+                            "explanation": "Explanation",
+                        }
                     )
-
-                    st.download_button(
-                        "Download Recommendations CSV",
-                        data=display_recommendations.to_csv(index=False).encode(
-                            "utf-8"
-                        ),
-                        file_name="bikeflow_recommendations.csv",
-                        mime="text/csv",
-                        key="download_recommendations",
-                    )
+                    display_recommendations["Source Station"] = display_recommendations[
+                        "Source Station"
+                    ].fillna("Unknown")
+                    display_recommendations["Target Station"] = display_recommendations[
+                        "Target Station"
+                    ].fillna("Unknown")
+                    with st.container(border=True):
+                        st.dataframe(
+                            display_recommendations,
+                            use_container_width=True,
+                            hide_index=True,
+                            height=420,
+                            column_config={
+                                "Bikes to Move": st.column_config.NumberColumn(
+                                    format="%d",
+                                ),
+                                "Priority Score": st.column_config.NumberColumn(
+                                    format="%.1f",
+                                ),
+                                "Explanation": st.column_config.TextColumn(
+                                    width="large",
+                                ),
+                            },
+                        )
+                        st.download_button(
+                            "Download Recommendations CSV",
+                            data=display_recommendations.to_csv(index=False).encode(
+                                "utf-8"
+                            ),
+                            file_name="bikeflow_recommendations.csv",
+                            mime="text/csv",
+                            key="download_recommendations",
+                        )
 
     except requests.RequestException as exc:
         st.error(f"Unable to load recommendations: {exc}")

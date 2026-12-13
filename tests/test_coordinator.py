@@ -1,6 +1,7 @@
 """Unit tests for BikeFlow's LangGraph pipeline coordination."""
 
 import unittest
+from datetime import date
 
 from coordinator.graph import build_bikeflow_graph
 
@@ -15,6 +16,39 @@ class EventRecorder:
 
 
 class BikeFlowGraphTests(unittest.TestCase):
+    def test_target_date_is_passed_to_each_agent_stage(self):
+        target_date = date(2026, 1, 22)
+        calls = []
+
+        def runner(stage):
+            def invoke(*, pipeline_id, target_date):
+                calls.append((stage, pipeline_id, target_date))
+                return {"agent_run_id": f"{stage}-1"}
+            return invoke
+
+        graph = build_bikeflow_graph(agent_runners={
+            "demand": runner("demand"),
+            "anomaly": runner("anomaly"),
+            "recommendation": lambda *, pipeline_id, anomaly_run_id, target_date: (
+                calls.append(("recommendation", pipeline_id, target_date))
+                or {"agent_run_id": "recommendation-1"}
+            ),
+        })
+        result = graph.invoke({
+            "pipeline_id": "pipeline-date",
+            "target_date": target_date,
+        })
+
+        self.assertEqual(result["pipeline_status"], "completed")
+        self.assertEqual(
+            calls,
+            [
+                ("demand", "pipeline-date", target_date),
+                ("anomaly", "pipeline-date", target_date),
+                ("recommendation", "pipeline-date", target_date),
+            ],
+        )
+
     def test_runs_agents_in_order_and_passes_current_anomaly_run(self):
         calls = []
         publisher = EventRecorder()

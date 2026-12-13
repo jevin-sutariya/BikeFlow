@@ -6,11 +6,17 @@ import json
 import logging
 import os
 import signal
+import time
 import uuid
+from datetime import date
 
 from confluent_kafka import Consumer, KafkaError
 from database.connection import get_db_connection
 from coordinator.graph import build_bikeflow_graph
+from coordinator.outbox import (
+    publish_pending_recommendations,
+    publish_pending_workflow_requests,
+)
 from coordinator.agent_execution import (
     execute_anomaly_agent,
     execute_demand_agent,
@@ -24,6 +30,19 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("bikeflow.coordinator.worker")
+MAX_WORKFLOW_ATTEMPTS = 2
+
+
+def _request_target_date(request) -> date | None:
+    value = request.get("target_date")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("target_date must be an ISO date string")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("target_date must be an ISO date string") from exc
 
 
 def main() -> None:
@@ -50,9 +69,28 @@ def main() -> None:
     signal.signal(signal.SIGTERM, request_stop)
     consumer.subscribe([request_topic])
     logger.info("Listening for pipeline requests on %s", request_topic)
+    last_outbox_poll = 0.0
 
     try:
         while not stopping:
+            now = time.monotonic()
+            if now - last_outbox_poll >= 5:
+                try:
+                    published_requests = publish_pending_workflow_requests(publisher)
+                    if published_requests:
+                        logger.info(
+                            "Published %s workflow request(s)", published_requests
+                        )
+                except Exception:
+                    logger.exception("Could not dispatch workflow request outbox")
+                try:
+                    published = publish_pending_recommendations(publisher)
+                    if published:
+                        logger.info("Published %s recommendation event(s)", published)
+                except Exception:
+                    logger.exception("Could not dispatch recommendation outbox")
+                last_outbox_poll = now
+
             message = consumer.poll(1.0)
             if message is None:
                 continue
@@ -78,6 +116,11 @@ def main() -> None:
                         {
                             "pipeline_id": pipeline_id,
                             "requested_at": request.get("requested_at", ""),
+                            **(
+                                {"target_date": _request_target_date(request)}
+                                if request.get("target_date") is not None
+                                else {}
+                            ),
                         }
                     )
                     logger.info(
@@ -117,6 +160,18 @@ def main() -> None:
                     logger.exception("Could not commit failed request offset")
 
     finally:
+        try:
+            published_requests = publish_pending_workflow_requests(publisher)
+            if published_requests:
+                logger.info("Published %s workflow request(s)", published_requests)
+        except Exception:
+            logger.exception("Could not flush workflow request outbox at shutdown")
+        try:
+            published = publish_pending_recommendations(publisher)
+            if published:
+                logger.info("Published %s recommendation event(s)", published)
+        except Exception:
+            logger.exception("Could not flush recommendation outbox at shutdown")
         consumer.close()
         publisher.close()
         logger.info("Coordinator worker stopped")
@@ -125,78 +180,151 @@ def main() -> None:
 def _process_tracked_execution(request, graph, publisher) -> None:
     execution_id = str(uuid.UUID(request["execution_id"]))
     execution_type = request["execution_type"]
-    conn = get_db_connection()
+    lock_conn = get_db_connection()
     try:
-        with conn.cursor() as cursor:
+        with lock_conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                (execution_id,),
+            )
+            if not cursor.fetchone()[0]:
+                logger.info("Execution %s is already being processed", execution_id)
+                return
             cursor.execute(
                 """
                 UPDATE agent_executions
                 SET status = 'running', started_at = CURRENT_TIMESTAMP,
                     attempts = attempts + 1
-                WHERE execution_id = %s AND status = 'queued'
-                RETURNING execution_type
+                WHERE execution_id = %s AND status IN ('queued', 'running')
+                RETURNING execution_type, target_date, attempts
                 """,
                 (execution_id,),
             )
             claimed = cursor.fetchone()
-        conn.commit()
+        lock_conn.commit()
         if not claimed:
             logger.info("Skipping duplicate or non-queued execution %s", execution_id)
             return
-    finally:
-        conn.close()
 
-    if claimed[0] != execution_type:
-        raise ValueError("Execution type does not match the queued database record")
-    logger.info("Starting %s agent execution %s", execution_type, execution_id)
-    if execution_type == "demand":
-        result = execute_demand_agent()
-    elif execution_type == "anomaly":
-        result = execute_anomaly_agent()
-    elif execution_type == "recommendation":
-        result = execute_recommendation_agent()
-    elif execution_type == "workflow":
-        result = graph.invoke(
+        if claimed[0] != execution_type:
+            raise ValueError("Execution type does not match the queued database record")
+        target_date = claimed[1] or _request_target_date(request)
+        attempt = claimed[2]
+        logger.info("Starting %s agent execution %s", execution_type, execution_id)
+        if execution_type not in {"demand", "anomaly", "recommendation", "workflow"}:
+            raise ValueError(f"Unsupported execution type: {execution_type}")
+
+        while True:
+            try:
+                if execution_type == "demand":
+                    result = execute_demand_agent(
+                        pipeline_id=str(execution_id), target_date=target_date
+                    )
+                elif execution_type == "anomaly":
+                    result = execute_anomaly_agent(
+                        pipeline_id=str(execution_id), target_date=target_date
+                    )
+                elif execution_type == "recommendation":
+                    result = execute_recommendation_agent(
+                        pipeline_id=str(execution_id), target_date=target_date
+                    )
+                else:
+                    result = graph.invoke(
+                        {
+                            "pipeline_id": str(execution_id),
+                            "requested_at": request.get("requested_at", ""),
+                            **({"target_date": target_date} if target_date else {}),
+                        }
+                    )
+            except Exception as exc:
+                logger.exception("Execution %s raised an error", execution_id)
+                result = {
+                    "pipeline_status": "failed",
+                    "pipeline_error": str(exc)[:4000],
+                }
+
+            failed = (
+                execution_type == "workflow"
+                and result.get("pipeline_status") == "failed"
+            ) or "pipeline_error" in result
+            if not failed or execution_type != "workflow" or attempt >= MAX_WORKFLOW_ATTEMPTS:
+                break
+
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        UPDATE agent_executions
+                        SET attempts = attempts + 1, started_at = CURRENT_TIMESTAMP,
+                            error_message = %s
+                        WHERE execution_id = %s AND status = 'running'
+                        RETURNING attempts
+                        """,
+                        (
+                            result.get("pipeline_error", "Workflow stage failed")[:4000],
+                            execution_id,
+                        ),
+                    )
+                    updated = cursor.fetchone()
+                conn.commit()
+            finally:
+                conn.close()
+            if not updated:
+                raise RuntimeError(f"Could not record retry for execution {execution_id}")
+            attempt = updated[0]
+            publisher.publish({
+                "event_type": "agent_execution.retrying",
+                "execution_id": execution_id,
+                "execution_type": execution_type,
+                "attempt": attempt,
+                "max_attempts": MAX_WORKFLOW_ATTEMPTS,
+                "error": result.get("pipeline_error", "Workflow stage failed"),
+            })
+            logger.warning(
+                "Retrying workflow %s (attempt %s/%s)",
+                execution_id,
+                attempt,
+                MAX_WORKFLOW_ATTEMPTS,
+            )
+
+        result_json = json.dumps(result, default=str)
+        failed = (
+            execution_type == "workflow"
+            and result.get("pipeline_status") == "failed"
+        ) or "pipeline_error" in result
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE agent_executions
+                    SET status = %s, result_summary = %s::JSONB,
+                        completed_at = CURRENT_TIMESTAMP, error_message = %s
+                    WHERE execution_id = %s AND status = 'running'
+                    """,
+                    (
+                        "failed" if failed else "completed",
+                        result_json,
+                        result.get("pipeline_error") if failed else None,
+                        execution_id,
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        publisher.publish(
             {
-                "pipeline_id": str(execution_id),
-                "requested_at": request.get("requested_at", ""),
+                "event_type": "agent_execution.failed" if failed else "agent_execution.completed",
+                "execution_id": str(execution_id),
+                "execution_type": execution_type,
+                "result_summary": result,
+                **({"error": result.get("pipeline_error")} if failed else {}),
             }
         )
-    else:
-        raise ValueError(f"Unsupported execution type: {execution_type}")
-
-    result_json = json.dumps(result, default=str)
-    failed = execution_type == "workflow" and result.get("pipeline_status") == "failed"
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                """
-                UPDATE agent_executions
-                SET status = %s, result_summary = %s::JSONB,
-                    completed_at = CURRENT_TIMESTAMP, error_message = %s
-                WHERE execution_id = %s AND status = 'running'
-                """,
-                (
-                    "failed" if failed else "completed",
-                    result_json,
-                    result.get("pipeline_error") if failed else None,
-                    execution_id,
-                ),
-            )
-        conn.commit()
+        logger.info("Agent execution %s %s", execution_id, "failed" if failed else "completed")
     finally:
-        conn.close()
-    publisher.publish(
-        {
-            "event_type": "agent_execution.failed" if failed else "agent_execution.completed",
-            "execution_id": str(execution_id),
-            "execution_type": execution_type,
-            "result_summary": result,
-            **({"error": result.get("pipeline_error")} if failed else {}),
-        }
-    )
-    logger.info("Agent execution %s %s", execution_id, "failed" if failed else "completed")
+        lock_conn.close()
 
 
 def _mark_execution_failed(execution_id, error: Exception) -> None:
