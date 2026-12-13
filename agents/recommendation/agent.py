@@ -12,6 +12,7 @@ No LLM is required for this numerical decision logic.
 from __future__ import annotations
 
 import math
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 from psycopg2.extras import Json
@@ -135,21 +136,32 @@ class RecommendationAgent:
             )
         return row[0]
 
-    def _load_snapshot(self, cur):
+    def _load_snapshot(self, cur, target_date: date | None = None):
         """Find a recent hour represented by enough stations for comparison."""
+        date_filter = ""
+        date_params = ()
+        if target_date is not None:
+            start_at = datetime.combine(target_date, time.min, tzinfo=timezone.utc)
+            end_at = datetime.combine(
+                target_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+            )
+            date_filter = "AND bucket_start >= %s AND bucket_start < %s"
+            date_params = (start_at, end_at)
         cur.execute(
-            """
+            f"""
             SELECT bucket_start
             FROM station_hourly_metrics
             WHERE forecast_method = %s
               AND expected_pickups IS NOT NULL
               AND expected_returns IS NOT NULL
+              AND baseline_confidence = 'standard'
+              {date_filter}
             GROUP BY bucket_start
             HAVING COUNT(*) >= %s
             ORDER BY bucket_start DESC
             LIMIT 1
             """,
-            (self.baseline_method, self.min_snapshot_stations),
+            (self.baseline_method, *date_params, self.min_snapshot_stations),
         )
         row = cur.fetchone()
         if row:
@@ -157,25 +169,37 @@ class RecommendationAgent:
 
         # Small/partial datasets may not meet the default station threshold.
         cur.execute(
-            """
+            f"""
             SELECT bucket_start
             FROM station_hourly_metrics
             WHERE forecast_method = %s
               AND expected_pickups IS NOT NULL
               AND expected_returns IS NOT NULL
+              {date_filter}
             GROUP BY bucket_start
             HAVING COUNT(*) >= 2
             ORDER BY bucket_start DESC
             LIMIT 1
             """,
-            (self.baseline_method,),
+            (self.baseline_method, *date_params),
         )
         row = cur.fetchone()
         if not row:
-            raise ValueError(
-                "No common timestamp has at least two stations with demand baselines. "
-                "Run the Demand Agent and verify forecast coverage."
+            cur.execute(
+                f"""
+                SELECT bucket_start
+                FROM station_hourly_metrics
+                WHERE TRUE
+                  {date_filter}
+                GROUP BY bucket_start
+                ORDER BY bucket_start DESC
+                LIMIT 1
+                """,
+                date_params,
             )
+            row = cur.fetchone()
+        if not row:
+            raise ValueError("No station-hour snapshot exists for the selected date")
         return row[0]
 
     def _load_station_snapshot(self, cur, snapshot_time, anomaly_run_id):
@@ -188,8 +212,13 @@ class RecommendationAgent:
                 m.pickup_count,
                 m.return_count,
                 m.net_flow,
-                m.expected_pickups,
-                m.expected_returns,
+                COALESCE(m.expected_pickups, 0) AS expected_pickups,
+                COALESCE(m.expected_returns, 0) AS expected_returns,
+                CASE
+                    WHEN m.expected_pickups IS NULL
+                      OR m.expected_returns IS NULL THEN 'none'
+                    ELSE m.baseline_confidence
+                END AS baseline_confidence,
                 s.latitude,
                 s.longitude,
 
@@ -246,13 +275,10 @@ class RecommendationAgent:
               ON a.metric_id = m.metric_id
 
             WHERE m.bucket_start = %s
-              AND m.forecast_method = %s
-              AND m.expected_pickups IS NOT NULL
-              AND m.expected_returns IS NOT NULL
               AND s.latitude IS NOT NULL
               AND s.longitude IS NOT NULL
             """,
-            (anomaly_run_id, snapshot_time, self.baseline_method),
+            (anomaly_run_id, snapshot_time),
         )
 
         columns = [description[0] for description in cur.description]
@@ -391,7 +417,14 @@ class RecommendationAgent:
 
         return pairs, selected
 
-    def run(self, conn, agent_run_id, *, anomaly_run_id=None) -> dict[str, Any]:
+    def run(
+        self,
+        conn,
+        agent_run_id,
+        *,
+        anomaly_run_id=None,
+        target_date: date | None = None,
+    ) -> dict[str, Any]:
         """Create pending redistribution recommendations in the caller's transaction."""
         if agent_run_id is None:
             raise ValueError("agent_run_id is required")
@@ -421,12 +454,12 @@ class RecommendationAgent:
                 )
                 if not cur.fetchone():
                     raise ValueError("The specified Anomaly run is not completed")
-            snapshot_time = self._load_snapshot(cur)
+            snapshot_time = self._load_snapshot(cur, target_date)
             station_rows = self._load_station_snapshot(
                 cur, snapshot_time, anomaly_run_id
             )
             sources, targets = self._find_candidates(station_rows)
-            flow_only = self.strategy == "auto" and (not sources or not targets)
+            flow_only = not sources or not targets
             if flow_only:
                 sources, targets = self._find_candidates(
                     station_rows, require_anomaly=False
@@ -442,6 +475,7 @@ class RecommendationAgent:
 
             created = 0
             skipped_existing_pair = 0
+            recommendation_ids = []
             priority_counts = {"low": 0, "medium": 0, "high": 0}
 
             for pair in selected_pairs:
@@ -450,7 +484,7 @@ class RecommendationAgent:
 
                 cur.execute(
                     """
-                    SELECT 1
+                    SELECT recommendation_id
                     FROM recommendations
                     WHERE source_metric_id = %s
                       AND target_metric_id = %s
@@ -458,19 +492,29 @@ class RecommendationAgent:
                     """,
                     (source["metric_id"], target["metric_id"]),
                 )
-                if cur.fetchone():
+                existing_recommendation = cur.fetchone()
+                if existing_recommendation:
                     skipped_existing_pair += 1
+                    recommendation_ids.append(existing_recommendation[0])
                     continue
 
                 evidence = {
                     "snapshot_time_utc": snapshot_time.isoformat(),
                     "time_zone": self.time_zone,
                     "baseline_method": self.baseline_method,
+                    "baseline_confidence": (
+                        "low"
+                        if flow_only
+                        or source["baseline_confidence"] != "standard"
+                        or target["baseline_confidence"] != "standard"
+                        else "standard"
+                    ),
                     "selection_strategy": selected_strategy,
                     "signal_basis": "historical_flow_only" if flow_only else "anomaly_and_flow",
                     "source": {
                         "station_id": source["station_id"],
                         "metric_id": source["metric_id"],
+                        "baseline_confidence": source["baseline_confidence"],
                         "flow_deviation_bikes": round(
                             source["flow_deviation"], 3
                         ),
@@ -484,6 +528,7 @@ class RecommendationAgent:
                     "target": {
                         "station_id": target["station_id"],
                         "metric_id": target["metric_id"],
+                        "baseline_confidence": target["baseline_confidence"],
                         "flow_deviation_bikes": round(
                             target["flow_deviation"], 3
                         ),
@@ -535,6 +580,7 @@ class RecommendationAgent:
                         agent_run_id
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
+                    RETURNING recommendation_id
                     """,
                     (
                         source["station_id"],
@@ -549,17 +595,30 @@ class RecommendationAgent:
                         agent_run_id,
                     ),
                 )
-                created += cur.rowcount
-                priority_counts[pair["priority"]] += cur.rowcount
+                recommendation_id = cur.fetchone()[0]
+                recommendation_ids.append(recommendation_id)
+                created += 1
+                priority_counts[pair["priority"]] += 1
 
         return {
             "agent_name": "recommendation",
             "total_metrics": total_metrics,
             "snapshot_time": snapshot_time,
+            "target_date": target_date,
             "input_window_start": snapshot_time,
             "input_window_end": snapshot_time,
             "time_zone": self.time_zone,
             "baseline_method": self.baseline_method,
+            "baseline_confidence": (
+                "low"
+                if flow_only
+                or any(
+                    row["baseline_confidence"] != "standard"
+                    for pair in selected_pairs
+                    for row in (pair["source"], pair["target"])
+                )
+                else "standard"
+            ),
             "selection_strategy": selected_strategy,
             "signal_basis": "historical_flow_only" if flow_only else "anomaly_and_flow",
             "anomaly_run_id": str(anomaly_run_id),
@@ -568,6 +627,7 @@ class RecommendationAgent:
             "target_candidates": len(targets),
             "geographic_candidate_pairs": len(all_pairs),
             "recommendations_created": created,
+            "recommendation_ids": recommendation_ids,
             "recommendations_skipped_existing_pending": skipped_existing_pair,
             "priority_counts": priority_counts,
             "max_distance_km": self.max_distance_km,

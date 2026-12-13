@@ -1,11 +1,16 @@
 # BikeFlow - Distributed AI-Based Bike-Sharing Management System
 
-**Course:** Distributed Systems Design (DSD)  
-**Current branch:** `features/agent-implementation`  
-**Documentation status:** December 4, 2026
+**Course:** Distributed Systems Design (DSD)
 
-> **Project status (8 December 2026):** The repository contains the PostgreSQL schema, three data-analysis agents, a LangGraph workflow coordinator, and Kafka request/event integration. End-to-end execution against the current Docker services still needs to be verified in the target environment.
-BikeFlow processes historical NYC Citi Bike trip data, calculates station-level demand baselines, identifies abnormal activity, and generates deterministic bicycle redistribution recommendations. The Demand, Anomaly, and Recommendation agents are coordinated by LangGraph, with Kafka carrying pipeline requests and lifecycle events and PostgreSQL storing results.
+BikeFlow processes historical NYC Citi Bike trip data, calculates station-level
+demand baselines, identifies abnormal activity, and generates deterministic
+bicycle redistribution recommendations. LangGraph coordinates the Demand,
+Anomaly, and Recommendation agents; Kafka carries pipeline requests and
+lifecycle events; PostgreSQL stores the results.
+
+The repository includes a historical data pipeline, a read-only FastAPI
+service, and a Streamlit dashboard. End-to-end execution with live PostgreSQL
+and Kafka services has not been validated.
 
 ## Table of Contents
 
@@ -20,13 +25,13 @@ BikeFlow processes historical NYC Citi Bike trip data, calculates station-level 
 - [9. Docker and Containerization](#9-docker-and-containerization)
 - [10. Environment Variables and Setup](#10-environment-variables-and-setup)
 - [11. Issues Encountered and Solutions](#11-issues-encountered-and-solutions)
-- [12. Execution Commands and Examples](#12-execution-commands-and-examples)
-- [13. Current Implementation Status](#13-current-implementation-status)
-- [14. Testing and Validation](#14-testing-and-validation)
-- [15. Architecture Decisions and Limitations](#15-architecture-decisions-and-limitations)
-- [16. Git and Branch Information](#16-git-and-branch-information)
+- [12. Testing and Validation](#12-testing-and-validation)
+- [13. Architecture Decisions and Limitations](#13-architecture-decisions-and-limitations)
 
-The current implementation includes a historical batch-processing pipeline, a read-only FastAPI service, and a Streamlit dashboard that reads results through the API. Kafka-based event replay and coordinated AI agents are later development stages; they should not be described as completed until implemented and tested.
+This checkout includes a historical data pipeline, three analysis agents, a LangGraph coordinator, Kafka request/event integration, a read-only FastAPI service, and a Streamlit dashboard. Follow the relevant setup guide to run the services; full end-to-end validation depends on a configured PostgreSQL database and loaded data.
+
+For local Windows or macOS development without Docker, see the
+[development setup guide](docs/development.md).
 ---
 
 ## 1. Project Overview
@@ -87,8 +92,8 @@ LangGraph executes these dependent stages in order and carries their results as 
 | LangChain / LangSmith | Not used directly by the implemented application workflow; LangGraph is the orchestration dependency |
 | python-dotenv | Loads `.env` configuration for host-side and containerized Python processes |
 | Docker / Docker Compose | Runs PostgreSQL, Kafka, Spark preprocessing, and the workflow worker |
-| Streamlit | Dependency and [dashboard/app.py](dashboard/app.py) placeholder are present, but no Streamlit application is implemented |
-| FastAPI | Dependency is present in the local environment lock file, but [api/main.py](api/main.py) is empty |
+| Streamlit | [dashboard/app.py](dashboard/app.py) displays historical station activity using the FastAPI service |
+| FastAPI | [api/main.py](api/main.py) provides read-only station and hourly-metric endpoints |
 | pytest | Test framework; focused tests cover graph sequencing and agent calculations, but there is no end-to-end integration suite |
 
 There is no standalone LangChain chain, tool, prompt chain, or LLM integration in the application code.
@@ -135,13 +140,14 @@ BikeFlow/
 │   ├── validate_data.py
 │   └── validate_processed.py
 ├── api/
-│   └── main.py              # Empty
+│   └── main.py
 ├── dashboard/
-│   └── app.py               # Empty
+│   └── app.py
 ├── docs/
 │   ├── architecture.md
-│   └── demo_plan.md
+│   └── development.md
 ├── tests/
+│   ├── test_coordinator.py
 │   └── test_recommendation.py
 ├── data/
 │   ├── raw/
@@ -150,9 +156,13 @@ BikeFlow/
 ├── .env.example
 ├── Dockerfile
 ├── Dockerfile.agent
+├── Dockerfile.api
+├── Dockerfile.dashboard
 ├── compose.yaml
 ├── requirements.txt
 ├── requirements-agent.txt
+├── requirements-api.txt
+├── requirements-dashboard.txt
 └── requirements-docker.txt
 ```
 
@@ -181,62 +191,19 @@ BikeFlow/
 
 ### Architecture
 
-```mermaid
-flowchart LR
-    CSV["Historical Citi Bike CSVs"] --> SPARK["PySpark preprocessing"]
-    ZIP["Raw ZIP archives"] --> SPARK
-    SPARK --> PARQUET["Trips, events, stations, hourly Parquet"]
-    PARQUET --> LOADER["Database repository loader"]
-    LOADER --> PG["PostgreSQL"]
-
-    SUBMIT["pipeline.requested producer"] --> REQ["Kafka pipeline requests"]
-    REQ --> WORKER["Kafka workflow worker"]
-    WORKER --> GRAPH["LangGraph StateGraph"]
-
-    GRAPH --> DEMAND["Demand Agent"]
-    DEMAND --> ANOMALY["Anomaly Agent"]
-    ANOMALY --> RECOMMEND["Recommendation Agent"]
-
-    DEMAND <--> PG
-    ANOMALY <--> PG
-    RECOMMEND <--> PG
-    WORKER --> EVENTS["Kafka agent-events topic"]
-    EVENTS --> MONITOR["Event reader / operator"]
-```
-
-[api/main.py](api/main.py) and [dashboard/app.py](dashboard/app.py) are empty placeholders. They are not currently part of an implemented runtime data flow.
+The detailed component and data-flow diagrams are in
+[docs/architecture.md](docs/architecture.md). At a high level, Spark
+preprocesses historical trips into Parquet files that are loaded into
+PostgreSQL. Kafka requests trigger the LangGraph workflow; FastAPI and
+Streamlit provide read-only views of historical station activity.
 
 ### Execution sequence
 
-```mermaid
-sequenceDiagram
-    participant Producer as Pipeline Submitter
-    participant Kafka as Kafka Request Topic
-    participant Worker as Workflow Worker
-    participant Graph as LangGraph
-    participant PG as PostgreSQL
-    participant Demand as Demand Agent
-    participant Anomaly as Anomaly Agent
-    participant Recommend as Recommendation Agent
-    participant Events as Kafka Event Topic
-
-    Producer->>Kafka: pipeline.requested JSON
-    Worker->>Kafka: Poll and consume request
-    Worker->>Graph: Invoke with pipeline ID/state
-    Graph->>Demand: Run Demand node
-    Demand->>PG: Update baselines and agent_run
-    Graph->>Events: demand agent.completed
-    Graph->>Anomaly: Run Anomaly node
-    Anomaly->>PG: Insert anomalies and update agent_run
-    Graph->>Events: anomaly agent.completed
-    Graph->>Recommend: Run Recommendation node
-    Recommend->>PG: Insert pending recommendations
-    Graph->>Events: recommendation agent.completed
-    Graph->>Events: pipeline.completed
-    Worker->>Kafka: Commit request offset after success
-```
-
-The preprocessing path is executed once or when source data is rebuilt. Agents execute sequentially within one LangGraph pipeline: Demand completes before Anomaly; Anomaly completes before Recommendation. Kafka decouples request submission from this database-backed workflow execution.
+The preprocessing and agent workflow are separate paths. After metrics are
+loaded into PostgreSQL, a Kafka request starts the coordinator worker. It
+invokes LangGraph, which runs Demand, Anomaly, and Recommendation in order and
+publishes lifecycle events. The worker commits the request offset after each
+processing attempt.
 
 ### Workflow steps
 
@@ -431,6 +398,10 @@ flowchart LR
     Complete --> END
     Failed --> END
 ```
+`pipeline_started -> demand -> anomaly -> recommendation -> complete`
+
+If an agent stage fails, the workflow routes to a terminal failure node instead
+of starting the next stage.
 
 Each agent node calls
 [coordinator/agent_execution.py](coordinator/agent_execution.py), which records
@@ -477,9 +448,9 @@ RECOMMENDATION_STRATEGY=auto
 These are deterministic data-availability rules, not accuracy guarantees or
 majority votes. Automatic forecasting does not select the seasonal method.
 
-The Kafka worker commits each processed request after graph execution. The
-workflow does not currently have durable LangGraph checkpointing, automatic
-stage retries, or a dead-letter topic; those would require additional
+The Kafka worker commits each request after its processing attempt, including
+failed attempts. The workflow has no durable LangGraph checkpointing, automatic
+stage retries, or dead-letter topic; adding these would require additional
 idempotency and recovery design.
 
 ### Apache Kafka
@@ -604,32 +575,13 @@ Kafka provides asynchronous message transport, while LangGraph provides workflow
 
 ## 7. PostgreSQL Database Design
 
-```mermaid
-erDiagram
-    STATIONS ||--o{ STATION_HOURLY_METRICS : has
-    STATIONS ||--o{ STATION_ANOMALIES : has
-    STATION_HOURLY_METRICS ||--o{ STATION_ANOMALIES : explains
-    AGENT_RUNS ||--o{ STATION_ANOMALIES : tracks
-    STATIONS ||--o{ RECOMMENDATIONS : source
-    STATIONS ||--o{ RECOMMENDATIONS : target
-    STATION_HOURLY_METRICS ||--o{ RECOMMENDATIONS : source_metric
-    STATION_HOURLY_METRICS ||--o{ RECOMMENDATIONS : target_metric
-    AGENT_RUNS ||--o{ RECOMMENDATIONS : tracks
-```
+See the [architecture guide](docs/architecture.md) for the database
+relationship diagram.
 
 ### Tables
 
 | Table | Purpose | Key / relationships |
 |---|---|---|
-| Python | Data pipeline, database loader, agent services | In use |
-| Apache Spark / PySpark | Clean and transform historical CSV data | Preprocessing completed for current dataset |
-| Parquet | Store cleaned trips, events, hourly metrics, and stations | Generated |
-| Docker / Docker Compose | Run Spark preprocessing and PostgreSQL | In use |
-| PostgreSQL 16 | Store station records, hourly metrics, and future agent results | Container and `bikeflow` database confirmed; loader connection fix pending |
-| Kafka | Distribute replayed station events between services | Planned / not yet confirmed implemented |
-| LangGraph | Coordinate the agent workflow | Planned / not yet confirmed implemented |
-| FastAPI | Read-only station and hourly-metric endpoints backed by PostgreSQL | Implemented and verified |
-| Streamlit | Dashboard with date/station filters and hourly activity chart | Implemented; database currently empty |
 | `stations` | Station identity and coordinates | `station_id TEXT PRIMARY KEY` |
 | `station_hourly_metrics` | Observed and forecast station-hour activity | Identity `metric_id`; FK `station_id`; unique `(station_id, bucket_start)` |
 | `station_anomalies` | One anomaly row per unusual metric/dimension | Identity `anomaly_id`; FKs to station, metric, and agent run |
@@ -1407,19 +1359,34 @@ Fill in this table using the results of the all-table row-count query in Section
 - **Spark output folders:** Parquet output paths are directories, not single `.parquet` files.
 - **No confirmed inventory:** Historical trip data does not directly provide live station bike availability.
 - **No destructive database reset:** Avoid `docker compose down -v` during normal development because it deletes the named database volume.
+| Issue | Resolution / current status |
+|---|---|
+| Spark hostname/network binding on Windows | Configure an explicit loopback driver host and bind address. |
+| Spark and PostgreSQL timestamp timezone mismatch | Set Spark's session timezone to `America/New_York`; attach that timezone to naive Parquet timestamps before insertion. |
+| Missing zero-activity station-hours | A database backfill exists, but preprocessing does not yet generate these rows automatically. |
+| Future data leakage in demand baselines | The demand window uses preceding rows only, excluding the target and future observations. |
+| Insufficient baseline samples | Expected-demand values remain `NULL` until a station/time partition has enough previous observations. |
+| Percent signs in anomaly SQL | Escape literal percent signs as `%%` in parameterized psycopg2 SQL. |
+| Docker image used stale source | Rebuild the relevant image after source changes; run instructions are kept outside this README. |
+| Recommendation duplicate counter | The skipped-existing-pair counter is initialized and incremented during recommendation creation. |
 
 ---
 
-## 14. Testing and Validation
+## 12. Testing and Validation
 
-### Existing automated test
+### Existing automated tests
 
-[tests/test_recommendation.py](tests/test_recommendation.py) contains pure unit tests for:
+[tests/test_recommendation.py](tests/test_recommendation.py) contains pure unit
+tests for:
 
 - Haversine distance from a point to itself.
 - High/medium/low priority bands.
 - Candidate classification for surplus and deficit stations.
 - Selection of a nearby source/target pair and suggested bike count.
+
+[tests/test_coordinator.py](tests/test_coordinator.py) tests ordered graph
+execution, passing the current Anomaly run to Recommendation, and routing
+stage failures to the pipeline failure path.
 
 The following files currently contain no implemented test code:
 
@@ -1493,10 +1460,13 @@ python -m kafka_integration.read_events --timeout 30 --from-beginning
 ```
 
 Successful pipeline execution should show `agent.completed` events for each stage and `pipeline.completed`. Failures should show `pipeline.failed` and a corresponding failed `agent_runs` row where an agent stage failed.
+These are not end-to-end integration tests: they do not start Kafka or
+PostgreSQL, run Spark preprocessing, or execute the real agents against a
+populated database.
 
 ---
 
-## 15. Architecture Decisions and Limitations
+## 13. Architecture Decisions and Limitations
 
 ### Decisions
 
@@ -1520,37 +1490,4 @@ Successful pipeline execution should show `agent.completed` events for each stag
 - Kafka event delivery is best-effort; PostgreSQL remains authoritative.
 - The implementation does not claim exactly-once Kafka delivery or distributed transactions.
 - It has no Kafka retry/DLQ implementation.
-- API and dashboard components are not implemented.
-- Test coverage is limited to pure recommendation calculations.
-
----
-
-## 16. Git and Branch Information
-
-The current branch is:
-
-```text
-features/agent-implementation
-```
-
-This branch contains Demand, Anomaly, Recommendation, LangGraph, Kafka, Docker, and database agent implementation work.
-
-### Common commands
-
-```powershell
-git status
-git branch --show-current
-git pull --ff-only
-git log --oneline --decorate --graph --all -15
-```
-
-Create a commit:
-
-```powershell
-git add README.md
-git diff --cached
-git commit -m "Document BikeFlow agent implementation"
-git push origin features/agent-implementation
-```
-
-Do not stage `.env`, raw data, extracted CSV files, processed Parquet data, virtual environments, or cache directories. Commit only source and documentation changes.
+- The dashboard does not display recommendations or use its selected date range to generate them.

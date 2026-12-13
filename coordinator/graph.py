@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from datetime import date
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -41,7 +42,11 @@ def build_bikeflow_graph(
 
     def run_stage(state: BikeFlowState, stage: str, **kwargs: Any) -> dict[str, Any]:
         try:
-            result = runners[stage](pipeline_id=state["pipeline_id"], **kwargs)
+            stage_args = {"pipeline_id": state["pipeline_id"], **kwargs}
+            target_date = state.get("target_date")
+            if target_date is not None:
+                stage_args["target_date"] = target_date
+            result = runners[stage](**stage_args)
             if not isinstance(result, dict) or not result.get("agent_run_id"):
                 raise ValueError(f"{stage} agent returned no agent_run_id")
         except Exception as exc:
@@ -64,6 +69,9 @@ def build_bikeflow_graph(
         pipeline_id = state.get("pipeline_id")
         if not isinstance(pipeline_id, str) or not pipeline_id.strip():
             raise ValueError("pipeline_id must be a non-empty string")
+        target_date = state.get("target_date")
+        if target_date is not None and not isinstance(target_date, date):
+            raise ValueError("target_date must be a date")
         return run_stage(state, "demand")
 
     def anomaly_node(state: BikeFlowState) -> dict[str, Any]:

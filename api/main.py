@@ -1,12 +1,16 @@
 import logging
 import os
+import json
 from datetime import date, datetime, time, timedelta, timezone
 from typing import List, Optional
+from uuid import UUID, uuid4
 
 import psycopg2
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
+
+from database.connection import get_db_connection
 
 load_dotenv()
 
@@ -64,6 +68,19 @@ class Recommendation(BaseModel):
 class RecommendationList(BaseModel):
     count: int
     items: List[Recommendation]
+
+
+class WorkflowRequest(BaseModel):
+    target_date: date
+
+
+class WorkflowStatus(BaseModel):
+    execution_id: str
+    target_date: Optional[date]
+    status: str
+    attempts: int
+    error_message: Optional[str]
+    result_summary: Optional[dict]
 
 
 def fetch_rows(query: str, params: tuple = ()) -> list:
@@ -193,10 +210,185 @@ def list_hourly_metrics(
     return HourlyMetricList(count=len(metrics), items=metrics)
 
 
+def _workflow_status(row) -> WorkflowStatus:
+    return WorkflowStatus(
+        execution_id=row[0],
+        target_date=row[1],
+        status=row[2],
+        attempts=row[3],
+        error_message=row[4],
+        result_summary=row[5],
+    )
+
+
+def _workflow_request_payload(execution_id: str, target_date: date) -> dict:
+    return {
+        "event_type": "agent_execution.requested",
+        "execution_id": execution_id,
+        "execution_type": "workflow",
+        "target_date": target_date.isoformat(),
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/workflows", response_model=WorkflowStatus, status_code=202)
+def submit_workflow(request: WorkflowRequest) -> WorkflowStatus:
+    execution_id = str(uuid4())
+    start_at = datetime.combine(request.target_date, time.min, tzinfo=timezone.utc)
+    end_at = start_at + timedelta(days=1)
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM station_hourly_metrics
+                    WHERE bucket_start >= %s AND bucket_start < %s
+                )
+                """,
+                (start_at, end_at),
+            )
+            if not cursor.fetchone()[0]:
+                raise HTTPException(
+                    status_code=422,
+                    detail="No station-hour data exists for the selected date",
+                )
+            cursor.execute(
+                """
+                INSERT INTO agent_executions (
+                    execution_id, execution_type, target_date
+                )
+                VALUES (%s, 'workflow', %s)
+                RETURNING execution_id::text, target_date, status, attempts,
+                          error_message, result_summary
+                """,
+                (execution_id, request.target_date),
+            )
+            row = cursor.fetchone()
+            cursor.execute(
+                """
+                INSERT INTO workflow_request_outbox (execution_id, payload)
+                VALUES (%s, %s::JSONB)
+                """,
+                (
+                    execution_id,
+                    json.dumps(
+                        _workflow_request_payload(
+                            execution_id, request.target_date
+                        )
+                    ),
+                ),
+            )
+        connection.commit()
+    except HTTPException:
+        connection.rollback()
+        raise
+    except psycopg2.Error as exc:
+        if connection is not None:
+            connection.rollback()
+        logger.exception("Could not create workflow execution")
+        raise HTTPException(
+            status_code=503,
+            detail="The workflow could not be recorded",
+        ) from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+    return _workflow_status(row)
+
+
+@app.get("/workflows/{execution_id}", response_model=WorkflowStatus)
+def get_workflow_status(execution_id: str) -> WorkflowStatus:
+    try:
+        parsed_id = str(UUID(execution_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid execution ID") from exc
+    rows = fetch_rows(
+        """
+        SELECT execution_id::text, target_date, status, attempts,
+               error_message, result_summary
+        FROM agent_executions
+        WHERE execution_id = %s AND execution_type = 'workflow'
+        """,
+        (parsed_id,),
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Workflow execution not found")
+    return _workflow_status(rows[0])
+
+
+@app.post(
+    "/workflows/{execution_id}/retry",
+    response_model=WorkflowStatus,
+    status_code=202,
+)
+def retry_workflow(execution_id: str) -> WorkflowStatus:
+    try:
+        parsed_id = str(UUID(execution_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid execution ID") from exc
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE agent_executions
+                SET status = 'queued', attempts = 0, result_summary = NULL,
+                    error_message = NULL, started_at = NULL, completed_at = NULL
+                WHERE execution_id = %s AND execution_type = 'workflow'
+                  AND status = 'failed' AND target_date IS NOT NULL
+                RETURNING execution_id::text, target_date, status, attempts,
+                          error_message, result_summary
+                """,
+                (parsed_id,),
+            )
+            row = cursor.fetchone()
+            if row and row[1] is not None:
+                cursor.execute(
+                    """
+                    INSERT INTO workflow_request_outbox (execution_id, payload)
+                    VALUES (%s, %s::JSONB)
+                    ON CONFLICT (execution_id) DO UPDATE
+                    SET payload = EXCLUDED.payload, status = 'pending',
+                        attempts = 0, last_error = NULL, published_at = NULL
+                    """,
+                    (
+                        parsed_id,
+                        json.dumps(
+                            _workflow_request_payload(parsed_id, row[1])
+                        ),
+                    ),
+                )
+        connection.commit()
+    except psycopg2.Error as exc:
+        if connection is not None:
+            connection.rollback()
+        logger.exception("Could not queue workflow retry %s", parsed_id)
+        raise HTTPException(
+            status_code=503,
+            detail="The workflow retry could not be recorded",
+        ) from exc
+    finally:
+        if connection is not None:
+            connection.close()
+
+    if not row:
+        raise HTTPException(
+            status_code=409,
+            detail="Only a failed workflow can be retried",
+        )
+    return _workflow_status(row)
+
+
 @app.get("/recommendations", response_model=RecommendationList)
 def list_recommendations(
     status: Optional[str] = None,
     priority: Optional[str] = None,
+    execution_id: Optional[str] = None,
     limit: int = Query(default=100, ge=1, le=1000),
 ) -> RecommendationList:
 
@@ -215,8 +407,14 @@ def list_recommendations(
             status_code=422,
             detail="Invalid recommendation priority",
         )
+    if execution_id is not None:
+        try:
+            execution_id = str(UUID(execution_id))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail="Invalid execution ID"
+            ) from exc
 
-    # Always select recommendations from the latest completed run
     rows = fetch_rows(
         """
         SELECT
@@ -234,21 +432,30 @@ def list_recommendations(
             r.created_at
         FROM recommendations AS r
         JOIN agent_runs AS ar
-            ON r.agent_run_id = ar.agent_run_id
+            ON ar.agent_name = 'recommendation'
+           AND ar.status = 'completed'
+        LEFT JOIN recommendation_run_items AS rri
+            ON rri.agent_run_id = ar.agent_run_id
+           AND rri.recommendation_id = r.recommendation_id
         LEFT JOIN stations AS source
             ON r.source_station_id = source.station_id
         LEFT JOIN stations AS target
             ON r.target_station_id = target.station_id
         WHERE
-            ar.agent_name = 'recommendation'
-            AND ar.status = 'completed'
-            AND ar.agent_run_id = (
-                SELECT agent_run_id
-                FROM agent_runs
-                WHERE agent_name = 'recommendation'
-                  AND status = 'completed'
-                ORDER BY completed_at DESC
-                LIMIT 1
+            (r.agent_run_id = ar.agent_run_id OR rri.agent_run_id = ar.agent_run_id)
+            AND (
+                (%s IS NOT NULL AND ar.pipeline_id = %s)
+                OR (
+                    %s IS NULL
+                    AND ar.agent_run_id = (
+                        SELECT agent_run_id
+                        FROM agent_runs
+                        WHERE agent_name = 'recommendation'
+                          AND status = 'completed'
+                        ORDER BY completed_at DESC
+                        LIMIT 1
+                    )
+                )
             )
             AND (%s IS NULL OR r.status = %s)
             AND (%s IS NULL OR r.priority = %s)
@@ -263,6 +470,9 @@ def list_recommendations(
         LIMIT %s
         """,
         (
+            execution_id,
+            execution_id,
+            execution_id,
             status,
             status,
             priority,

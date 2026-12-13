@@ -21,7 +21,7 @@ Usage:
 """
 
 from typing import Any, Dict, Optional, List
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from statistics import median
 from psycopg2.extras import Json
 
@@ -99,7 +99,9 @@ class AnomalyDetectionAgent:
             f"timezone: {self.time_zone}"
         )
 
-    def run(self, conn, agent_run_id: str) -> Dict[str, Any]:
+    def run(
+        self, conn, agent_run_id: str, *, target_date: date | None = None
+    ) -> Dict[str, Any]:
         """
         Detect anomalies in station-hour metrics.
 
@@ -133,6 +135,15 @@ class AnomalyDetectionAgent:
             "algorithm_distribution": {},
             "errors": [],
         }
+        date_filter = ""
+        date_params = ()
+        if target_date is not None:
+            start_at = datetime.combine(target_date, time.min, tzinfo=timezone.utc)
+            end_at = datetime.combine(
+                target_date + timedelta(days=1), time.min, tzinfo=timezone.utc
+            )
+            date_filter = "AND bucket_start >= %s AND bucket_start < %s"
+            date_params = (start_at, end_at)
 
         try:
             # Initialize lifecycle manager
@@ -150,8 +161,7 @@ class AnomalyDetectionAgent:
 
             with conn.cursor() as cur:
                 # Get metrics with valid baselines
-                cur.execute(
-                    """
+                query = """
                     SELECT
                         metric_id,
                         station_id,
@@ -168,25 +178,30 @@ class AnomalyDetectionAgent:
                     WHERE forecast_method = %s
                       AND expected_pickups IS NOT NULL
                       AND expected_returns IS NOT NULL
+                      AND baseline_confidence = 'standard'
+                      {date_filter}
                     ORDER BY bucket_start DESC
                     LIMIT 10000
-                    """,
-                    (
+                """
+                params = (
                         self.time_zone,
                         self.time_zone,
                         self.baseline_method,
-                    ),
-                )
+                    ) + date_params
+                cur.execute(query.format(date_filter=date_filter), params)
 
                 metrics_data = cur.fetchall()
                 metrics["total_metrics_evaluated"] = len(metrics_data)
                 metrics["eligible_metrics"] = len(metrics_data)
                 if not metrics_data:
-                    raise ValueError("No metrics have demand baselines for the configured forecast method")
-
-                logger.info(
-                    f"Evaluating {len(metrics_data)} metrics with valid baselines"
-                )
+                    logger.warning(
+                        "No standard-confidence demand baselines for this run; "
+                        "continuing without anomaly signals"
+                    )
+                else:
+                    logger.info(
+                        f"Evaluating {len(metrics_data)} metrics with standard-confidence baselines"
+                    )
 
                 # Process each metric
                 for (
