@@ -577,6 +577,8 @@ Kafka provides asynchronous message transport, while LangGraph provides workflow
 
 See the [architecture guide](docs/architecture.md) for the database
 relationship diagram.
+For a table-by-table description, agent/workflow usage, and relationship
+diagram, see the [database tables and flows guide](docs/database-tables.md).
 
 ### Tables
 
