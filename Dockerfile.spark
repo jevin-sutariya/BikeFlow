@@ -1,0 +1,22 @@
+# Apache Spark 4.3.0 with Java 17 and Python
+FROM apache/spark:4.3.0-scala2.13-java17-python3-ubuntu
+
+USER root
+
+WORKDIR /app
+
+# Use the Java installation already provided by the Spark image
+ENV JAVA_HOME=/opt/java/openjdk
+ENV SPARK_HOME=/opt/spark
+ENV PATH="${JAVA_HOME}/bin:${SPARK_HOME}/bin:${PATH}"
+
+# Python configuration
+ENV PYSPARK_PYTHON=python3
+ENV PYTHONUNBUFFERED=1
+
+COPY requirements-docker.txt .
+
+RUN python3 -m pip install --no-cache-dir -r requirements-docker.txt
+
+# Return to the Spark image's non-root user
+USER 185

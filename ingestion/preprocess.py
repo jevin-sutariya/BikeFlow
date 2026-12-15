@@ -6,32 +6,57 @@ from pyspark.sql.functions import (
     col, window, to_timestamp, unix_timestamp,
     sum, when, lit, first
 )
+import logging
+
 
 os.environ["SPARK_LOCAL_IP"] = "127.0.0.1"
 
+logger = logging.getLogger(__name__)
 
-RAW_DIR = "data/raw"
-OUTPUT_DIR = "data/processed"
+def create_spark_session():
+    """
+    Create a Spark session.
 
-spark = (
-    SparkSession.builder
-    .appName("BikeFlow Data Preprocessing")
-    .master("local[*]")
-    .config("spark.driver.host", "127.0.0.1")
-    .config("spark.driver.bindAddress", "0.0.0.0")
-    .config("spark.sql.session.timeZone", "America/New_York")
-    .getOrCreate()
-)
+    The Spark master URL is supplied by spark-submit.
+    This allows the same code to run on a local Spark
+    installation or a standalone Spark cluster.
+    """
+
+    spark = (
+        SparkSession.builder
+        .appName("BikeFlow-Preprocessing")
+        .config(
+            "spark.sql.session.timeZone",
+            "America/New_York"
+        )
+        .config(
+            "spark.sql.shuffle.partitions",
+            "8"
+        )
+        .getOrCreate()
+    )
+
+    logger.info("Spark application started")
+    logger.info("Spark master: %s", spark.sparkContext.master)
+    logger.info("Spark application ID: %s", spark.sparkContext.applicationId)
+
+    return spark
+
+spark = create_spark_session()
 
 spark.sparkContext.setLogLevel("WARN")
 
 # Resolve paths relative to the BikeFlow project folder
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RAW_DIR = PROJECT_ROOT / "data" / "raw"
-EXTRACTED_DIR = PROJECT_ROOT / "data" / "extracted"
+PROJECT_ROOT =  Path("/app")
+DATA_DIR = PROJECT_ROOT / "data"
+
+RAW_DIR = DATA_DIR / "raw"
+EXTRACTED_DIR = DATA_DIR / "extracted"
+OUTPUT_DIR = DATA_DIR / "processed"
 
 EXTRACTED_DIR.mkdir(parents=True, exist_ok=True)
-
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    
 # Extract ZIP files (skip files that already exist)
 for zip_path in RAW_DIR.glob("*.zip"):
     with zipfile.ZipFile(zip_path, "r") as zip_ref:

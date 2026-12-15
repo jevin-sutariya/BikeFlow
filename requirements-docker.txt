@@ -1,2 +1,7 @@
 # Spark dependencies
-pyspark==4.3.0
+pyspark==4.2.1
+pyarrow
+psycopg2-binary
+python-dotenv
+pandas
+numpy

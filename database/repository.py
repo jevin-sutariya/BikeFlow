@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from database.connection import get_db_connection
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 
 ROOT = Path(__file__).resolve().parent.parent

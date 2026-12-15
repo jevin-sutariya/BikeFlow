@@ -1,0 +1,32 @@
+docker compose build 
+docker ps 
+docker compose up -d spark-master spark-worker-1 spark-worker-2
+
+
+docker logs --tail 50 bikeflow-spark-master
+docker logs --tail 50 bikeflow-spark-worker-1
+docker logs --tail 50 bikeflow-spark-worker-2
+
+docker exec bikeflow-spark-master ls -lah /app/ingestion
+
+docker compose down
+
+docker exec -it bikeflow-spark-master /opt/spark/bin/spark-submit `
+  --master spark://spark-master:7077 `
+  --deploy-mode client `
+  --name BikeFlow-Preprocessing `
+  --total-executor-cores 4 `
+  --executor-cores 2 `
+  --executor-memory 1G `
+  --conf spark.driver.host=spark-master `
+  --conf spark.driver.bindAddress=0.0.0.0 `
+  /app/ingestion/preprocess.py
+
+http://localhost:8088/
+
+docker exec bikeflow-spark-master ls -lah /app/data/processed
+
+docker exec -e POSTGRES_HOST=postgres -e POSTGRES_PORT=5432 -w /app bikeflow-spark-master python3 -c "from database.connection import get_db_connection; c=get_db_connection(); print('Database connected successfully'); c.close()"
+
+
+docker exec -it -w /app bikeflow-spark-master python3 -m database.repository
